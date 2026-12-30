@@ -15,6 +15,7 @@ public struct Capabilities: Sendable {
     public var driver: CameraDriver = .atik
     public var hasCooling = true, hasPresets = true, hasReadoutSpeed = true, hasAdvanced = true
     public var chameleon: ChameleonCaps?
+    public var zwo: ZWOCaps?
 
     public static let cameraFlagNames: [(Int, String)] = [
         (1, "readout FIFO"), (2, "external trigger"), (4, "preview mode"), (8, "subsampled readout"),
@@ -79,6 +80,7 @@ public struct AdvancedState: Sendable {
     public var processing: Int?                 // bit 1 linearize, bit 2 venetian-blind correction (CCDs)
     public var windowHeater: Int?               // 0–255
     public var darkMode: Bool?
+    public var zwo: ZWOState?
 }
 
 public enum AdvancedSetting: Sendable {
@@ -89,6 +91,12 @@ public enum AdvancedSetting: Sendable {
     case windowHeater(Int)
     case coolerPower(Int)                       // fixed cooler power, from ArtemisCoolingInfo's min to max
     case option(UInt16, UInt16)
+    // ZWO ASI cameras
+    case zwoBandwidth(Int)                      // USB bandwidth, percent
+    case zwoHighSpeed(Bool)
+    case zwoHardwareBin(Bool)
+    case zwoFlip(Int)                           // 0 none, 1 horizontal, 2 vertical, 3 both
+    case zwoAntiDew(Bool)
 }
 
 extension AtikSDKCamera {
@@ -141,6 +149,8 @@ extension AtikSDKCamera {
             try check(ArtemisSetCoolingPower(h, Int32(v)), "cooler power")
         case .option(let id, let v):
             try setOption(id, v)
+        default:
+            throw CameraError("not available on this camera")
         }
     }
 }

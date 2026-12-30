@@ -7,11 +7,14 @@ import AstroCore
 //   astrocheck expose S [FILE]  one S-second frame, with min, max and mean; FILE gets a FITS copy
 //   astrocheck exptest [S ...]  frames at several exposures; checks the exposure read back
 //   astrocheck live [S [N]]     N frames (default 30) of a live stream at S seconds, with the frame rate
+//   astrocheck region S BIN [X Y W H]  one frame at a bin and subframe (unbinned pixels), with its size and origin
+//   astrocheck abort S          start an S-second exposure, abort it after 2 s, then take a short one to check recovery
+//   astrocheck cool T [SECONDS]  cool to T C for SECONDS (default 30), print temperature and power every 5 s, then switch the cooler off
 //   astrocheck sim [FILE]       run the simulated camera, check the FITS round trip and star measurement
 // Set ASTRO_CAMERA=N to choose camera N from the list for every command.
 
-func run(_ cam: CameraBackend, seconds: Double, kind: FrameKind = .light) throws -> Frame {
-    try cam.begin(exposure: seconds, kind: kind, bin: 1, subframe: nil)
+func run(_ cam: CameraBackend, seconds: Double, kind: FrameKind = .light, bin: Int = 1, subframe: Subframe? = nil) throws -> Frame {
+    try cam.begin(exposure: seconds, kind: kind, bin: bin, subframe: subframe)
     let t0 = Date()
     while !cam.poll().ready {
         Thread.sleep(forTimeInterval: 0.005)
@@ -38,7 +41,7 @@ let args = Array(CommandLine.arguments.dropFirst())
 do {
     switch args.first {
     case nil:
-        print("Atik SDK \(AtikSDK.version), Aravis \(Aravis.version)")
+        print("Atik SDK \(AtikSDK.version), Aravis \(Aravis.version), ZWO ASI SDK \(ZWOSDK.version)")
         let devs = Devices.scan()
         if devs.isEmpty { print("no cameras found") }
         for (i, d) in devs.enumerated() { print("  [\(i)] \(d.driver.rawValue)  \(d.name)  serial \(d.serial)") }
@@ -89,7 +92,10 @@ do {
         guard cam.supportsLive else { throw CameraError("this camera has no live stream") }
         let secs = args.count > 1 ? Double(args[1]) ?? 0.02 : 0.02
         let n = args.count > 2 ? Int(args[2]) ?? 30 : 30
-        try cam.startLive(exposure: secs, bin: 1, subframe: nil)
+        // ASTRO_SUB=x,y,w,h and ASTRO_BIN=n give the stream a subframe (unbinned pixels) and a bin.
+        let sr = (ProcessInfo.processInfo.environment["ASTRO_SUB"] ?? "").split(separator: ",").compactMap { Int($0) }
+        let lb = Int(ProcessInfo.processInfo.environment["ASTRO_BIN"] ?? "") ?? 1
+        try cam.startLive(exposure: secs, bin: lb, subframe: sr.count == 4 ? Subframe(x: sr[0], y: sr[1], width: sr[2], height: sr[3]) : nil)
         var got = 0, t0 = Date(), last = Date()
         while got < n {
             if let f = try cam.nextFrame(timeout: 0.1) {
@@ -115,6 +121,22 @@ do {
                 print("  region steps x \(k.xIncrement) y \(k.yIncrement) w \(k.widthIncrement) h \(k.heightIncrement); mirror \(k.hasReverse)  bin mode \(k.hasBinningMode)  temperature \(cam.deviceTemperature().map { String(format: "%.1f C", $0) } ?? "n/a")")
             }
             if let s = try cam.settings() { print("settings: \(s)") }
+        } else if d.driver == .zwo {
+            let caps = cam.capabilities()
+            if let k = caps.zwo {
+                print(String(format: "exposure %.6g–%.6g s  bins %@  gain %d–%d  offset %d–%d  region steps w %d h %d  cooler %@ (target %d to %d C)  shutter %@  color %@",
+                             k.exposureMin, k.exposureMax, k.bins.map(String.init).joined(separator: ","), k.gainMin, k.gainMax, k.offsetMin, k.offsetMax,
+                             k.widthIncrement, k.heightIncrement, k.hasCooler ? "yes" : "no", k.targetMin, k.targetMax,
+                             k.mechanicalShutter ? "yes" : "no", k.color ? "yes" : "no"))
+                print("  bandwidth \(k.bandwidthMin.map(String.init) ?? "n/a")–\(k.bandwidthMax.map(String.init) ?? "n/a")  high speed \(k.hasHighSpeed)  hardware bin \(k.hasHardwareBin)  flip \(k.hasFlip)  anti-dew \(k.hasAntiDew)")
+            }
+            let c = try cam.cooling()
+            print("sensor \(c.temperature.map { String(format: "%.1f C", $0) } ?? "?")  cooler on \(c.on)  power \(c.power.map { String(format: "%.0f%%", 100 * $0) } ?? "?")")
+            if let g = try cam.gainState() {
+                print("gain \(g.gain) (\(g.gainMin)–\(g.gainMax))  offset \(g.offset) (\(g.offsetMin)–\(g.offsetMax))  presets " +
+                      g.presets.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\(g.labels[$0.key] ?? $0.key.label): gain \($0.value.gain) offset \($0.value.offset)" }.joined(separator: "; "))
+            }
+            if let z = cam.advanced().zwo { print("settings: \(z)") }
         } else {
             let c = try cam.cooling()
             print("sensor \(c.temperature.map { String(format: "%.2f C", $0) } ?? "?")  cooler on \(c.on)  power \(c.power ?? -1)")
@@ -141,6 +163,48 @@ do {
                 print("wrote \(url.path)")
             }
         }
+    case "region":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let secs = args.count > 1 ? Double(args[1]) ?? 0.01 : 0.01
+        let bin = args.count > 2 ? Int(args[2]) ?? 1 : 1
+        let r = args.dropFirst(3).compactMap { Int($0) }
+        let sub = r.count == 4 ? Subframe(x: r[0], y: r[1], width: r[2], height: r[3]) : nil
+        let f = try run(cam, seconds: secs, bin: bin, subframe: sub)
+        print("origin (\(f.x), \(f.y))  size \(f.width)x\(f.height)  bin \(f.binX)")
+        describe(f)
+    case "abort":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let secs = args.count > 1 ? Double(args[1]) ?? 10 : 10
+        try cam.begin(exposure: secs, kind: .light, bin: 1, subframe: nil)
+        let t0 = Date()
+        Thread.sleep(forTimeInterval: 2)
+        print("phase before abort: \(cam.poll().phase.rawValue), remaining \(String(format: "%.1f", cam.poll().remaining)) s")
+        cam.abort()
+        Thread.sleep(forTimeInterval: 0.5)
+        let p = cam.poll()
+        print(String(format: "aborted after %.2f s: phase %@, ready %@", Date().timeIntervalSince(t0), p.phase.rawValue, p.ready ? "yes" : "no"))
+        let f = try run(cam, seconds: 0.01)
+        describe(f)
+        print("recovered: a 10 ms frame followed the abort")
+    case "cool":
+        let (_, cam) = try pick()
+        defer { try? cam.warmUp(); cam.close(); Devices.shutdown() }
+        let target = args.count > 1 ? Double(args[1]) ?? 15 : 15
+        let secs = args.count > 2 ? Double(args[2]) ?? 30 : 30
+        try cam.setCooling(target)
+        let t0 = Date()
+        while Date().timeIntervalSince(t0) < secs {
+            let c = try cam.cooling()
+            print(String(format: "%3.0f s  %@  power %@  on %@", Date().timeIntervalSince(t0), c.temperature.map { String(format: "%.1f C", $0) } ?? "?",
+                         c.power.map { String(format: "%.0f%%", 100 * $0) } ?? "?", c.on ? "yes" : "no"))
+            Thread.sleep(forTimeInterval: 5)
+        }
+        try cam.warmUp()
+        Thread.sleep(forTimeInterval: 1)
+        let c = try cam.cooling()
+        print("cooler off: on \(c.on), power \(c.power.map { String(format: "%.0f%%", 100 * $0) } ?? "?")")
     case "sim":
         let cam = SimulatedCamera()
         let f = try run(cam, seconds: 0.2)

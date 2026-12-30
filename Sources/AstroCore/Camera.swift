@@ -26,8 +26,8 @@ func check(_ code: Int32, _ what: String) throws {
 
 /// Which library talks to a camera.
 public enum CameraDriver: String, Sendable {
-    case atik, aravis, sim
-    public var label: String { switch self { case .atik: "Atik SDK"; case .aravis: "Aravis"; case .sim: "simulator" } }
+    case atik, aravis, zwo, sim
+    public var label: String { switch self { case .atik: "Atik SDK"; case .aravis: "Aravis"; case .zwo: "ZWO ASI SDK"; case .sim: "simulator" } }
 }
 
 public struct DeviceInfo: Identifiable, Hashable, Sendable {
@@ -78,6 +78,8 @@ public struct GainState: Sendable {
     public var gain = 0, gainMin = 0, gainMax = 0
     public var offset = 0, offsetMin = 0, offsetMax = 0
     public var presets: [GainMode: (gain: Int, offset: Int)] = [:]
+    /// Names for the presets, when the camera has its own (ZWO: Highest DR, Lowest RN); empty for the Atik names.
+    public var labels: [GainMode: String] = [:]
     /// The gain and offset the camera is using: the preset's values in a preset mode.
     public var active: (gain: Int, offset: Int) { mode == .custom ? (gain, offset) : (presets[mode] ?? (gain, offset)) }
 }
@@ -134,6 +136,8 @@ public struct Frame: Sendable {
     public var bitDepth = 16
     public var deviceTemperature: Double?
     public var mirrorX = false, mirrorY = false
+    /// Electrons per count the SDK reports at the gain of this frame (ZWO cameras).
+    public var egain: Double?
     /// The values as real numbers, when processing has made them fractional (background removal);
     /// `pixels` then holds the same values rounded, for statistics and measurement.
     public var real: [Float]?

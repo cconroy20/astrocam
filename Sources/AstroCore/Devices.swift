@@ -10,6 +10,7 @@ public enum Devices {
         var out: [DeviceInfo] = []
         if !skip.contains(.atik) { out += AtikSDK.devices(retry: retry) }
         if !skip.contains(.aravis) { out += Aravis.devices(retry: retry) }
+        if !skip.contains(.zwo) { out += ZWOSDK.devices() }
         return out
     }
 
@@ -17,6 +18,7 @@ public enum Devices {
         switch d.driver {
         case .atik: return try AtikSDKCamera(device: d)
         case .aravis: return try AravisCamera(device: d)
+        case .zwo: return try ZWOCamera(device: d)
         case .sim: return SimulatedCamera()
         }
     }
