@@ -9,6 +9,7 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 - Quit during a loop. The app quits within a second or two.
 - Unplug a camera during a long exposure and during a loop. Its tab shows a hollow dot and the other tabs keep running. Plug it in again: the same tab reconnects.
 - Autosave of FITS and PNG during a loop writes one PNG for each FITS file.
+- A dark on each camera: IMAGETYP, file name and the cap-the-lens note.
 
 ## Two cameras of the same make
 

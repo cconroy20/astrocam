@@ -229,3 +229,29 @@ struct IntField: View {
             .onSubmit { text = String(value) }
     }
 }
+
+/// A text field that keeps what is typed in a local draft and commits it on Return or when focus leaves, so the
+/// model never sees half-typed text. A value the model rejects (the binding keeps its old value) shows the old one again.
+struct DraftText: View {
+    let title: String
+    @Binding var value: String
+    var width: CGFloat? = nil
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    private func commit() {
+        value = draft.trimmingCharacters(in: .whitespaces)
+        draft = value
+    }
+
+    var body: some View {
+        TextField(title, text: $draft)
+            .focused($focused)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: width)
+            .onAppear { draft = value }
+            .onChange(of: value) { _, v in if !focused { draft = v } }
+            .onChange(of: focused) { _, f in if !f { commit() } }
+            .onSubmit { commit() }
+    }
+}

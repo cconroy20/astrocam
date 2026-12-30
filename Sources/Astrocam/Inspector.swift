@@ -188,7 +188,7 @@ struct FramePanel: View {
     var body: some View {
         Panel("Frame stats") {
             if let f = model.frame, let s = model.stats {
-                Text(model.sourceName.isEmpty ? "\(String(format: "%g", f.exposure)) s" : model.sourceName)
+                Text(model.sourceName.isEmpty ? "\(f.kind.label) · \(String(format: "%g", f.exposure)) s" : model.sourceName)
                     .font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Readout("Size", "\(f.width) × \(f.height)" + (f.binX > 1 ? ", bin \(f.binX)" : ""))
                 if f.x != 0 || f.y != 0 || f.width * f.binX != (model.props?.width ?? f.width * f.binX) {

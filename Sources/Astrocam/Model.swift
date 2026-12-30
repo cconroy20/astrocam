@@ -133,6 +133,13 @@ final class CameraModel: ObservableObject {
             if running, liveActive, exposure != oldValue { setLiveExposure() }
         }
     }
+    /// Light, dark, bias or flat, kept for each camera. A bias runs at the camera's shortest exposure; the time set
+    /// by the user is kept and comes back when the type changes.
+    @Published var frameType: FrameKind { didSet { defaults.set(frameType.rawValue, forKey: "frameType") } }
+    /// The time each frame is exposed for: the camera's minimum for a bias, else the time set, at least the minimum.
+    var effectiveExposure: Double { frameType == .bias ? minExposure : max(exposure, minExposure) }
+    /// A dark or bias on a camera without a shutter needs the lens capped.
+    var needsCap: Bool { frameType.closed && props?.hasShutter != true }
     @Published var useSubframe = false
     @Published var subframe = Subframe(x: 0, y: 0, width: 1024, height: 1024)
     @Published var count = 1
@@ -294,6 +301,10 @@ final class CameraModel: ObservableObject {
     @Published var nightFolders: Bool { didSet { defaults.set(nightFolders, forKey: "nightFolders") } }
     @Published var prefix: String { didSet { defaults.set(prefix, forKey: "prefix") } }
     @Published var object: String { didSet { defaults.set(object, forKey: "object") } }
+    @Published var telescope: String { didSet { defaults.set(telescope, forKey: "telescope") } }
+    @Published var filterName: String { didSet { defaults.set(filterName, forKey: "filter") } }
+    /// Focal length in millimeters; 0 when not set.
+    @Published var focalLength: Double { didSet { defaults.set(focalLength, forKey: "focalLength") } }
     @Published private(set) var lastSaved: URL?
 
     @Published private(set) var log: [LogLine] = []
@@ -397,6 +408,10 @@ final class CameraModel: ObservableObject {
         nightFolders = d.object(forKey: "nightFolders") as? Bool ?? true
         prefix = d.string(forKey: "prefix") ?? ""
         object = d.string(forKey: "object") ?? ""
+        telescope = d.string(forKey: "telescope") ?? ""
+        filterName = d.string(forKey: "filter") ?? ""
+        focalLength = max(0, (d.object(forKey: "focalLength") as? NSNumber)?.doubleValue ?? 0)
+        frameType = d.string(forKey: "frameType").flatMap { FrameKind(rawValue: $0) } ?? .light
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Astrocam")
         saveFolder = d.string(forKey: "saveFolder").map { URL(fileURLWithPath: $0) } ?? docs
         autosaveLimitGB = d.object(forKey: "autosaveLimitGB") as? Int ?? 20
@@ -793,10 +808,10 @@ final class CameraModel: ObservableObject {
     private var fpsMarks: [Date] = []
 
     private func beginLive() {
-        let secs = max(exposure, minExposure)
+        let secs = effectiveExposure
         let sub = useSubframe ? clampedSubframe() : nil
         let b = hardwareBinning ? bin : 1
-        exposureSettings = (kind: .light, exposure: secs, bin: b, sub: sub)
+        exposureSettings = (kind: frameType, exposure: secs, bin: b, sub: sub)
         let id = runID
         progress = ExposureProgress(phase: .exposing, remaining: secs)
         exposureStarted = Date()
@@ -858,10 +873,12 @@ final class CameraModel: ObservableObject {
         }
         var g = f
         g.deviceTemperature = deviceTemp
-        let n = frameNumber, exp = g.exposure
+        g.kind = exposureSettings?.kind ?? frameType
+        g.runIndex = sequenceDone
+        let n = frameNumber, exp = g.exposure, label = g.kind.label
         let logIt = frameNumber == 1 || frameNumber % 100 == 0
         show(g, then: logIt ? { s in
-            self.note(String(format: "Live frame %d: %g s, median %.0f, max %d%@.", n, exp, s.median, s.max,
+            self.note(String(format: "Live %@ frame %d: %g s, median %.0f, max %d%@.", label, n, exp, s.median, s.max,
                              s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
         } : nil)
         autosaveFrame(g)
@@ -896,9 +913,9 @@ final class CameraModel: ObservableObject {
 
     private func beginNext() {
         guard running, !stopRequested else { return }
-        let secs = max(exposure, minExposure)
+        let secs = effectiveExposure
         let sub = useSubframe ? clampedSubframe() : nil
-        let settings = (kind: FrameKind.light, exposure: secs, bin: hardwareBinning ? bin : 1, sub: sub)   // Apx cameras bin only in software
+        let settings = (kind: frameType, exposure: secs, bin: hardwareBinning ? bin : 1, sub: sub)   // Apx cameras bin only in software
         exposureSettings = settings
         finishing = false
         pollErrors = 0
@@ -996,11 +1013,13 @@ final class CameraModel: ObservableObject {
         f.deviceTemperature = deviceTemp
         frameNumber += 1
         sequenceDone += 1
+        f.runIndex = sequenceDone
+        f.runCount = sequenceTotal
         sourceName = ""
-        let n = frameNumber, exp = f.exposure
+        let n = frameNumber, exp = f.exposure, label = f.kind.label
         // The log line waits for the statistics, which are measured off the main thread.
         show(f, then: { s in
-            self.note(String(format: "Frame %d: %g s, median %.0f, max %d%@.", n, exp,
+            self.note(String(format: "%@ frame %d: %g s, median %.0f, max %d%@.", label, n, exp,
                              s.median, s.max, s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
         })
         autosaveFrame(f)
@@ -1266,7 +1285,8 @@ final class CameraModel: ObservableObject {
         let clean: (String) -> String = { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "_")
             .replacingOccurrences(of: "/", with: "-") }
         if !clean(prefix).isEmpty { parts.append(clean(prefix)) }
-        if !clean(object).isEmpty { parts.append(clean(object)) }
+        // A dark, bias or flat is named for its type; the object is for lights.
+        if f.kind != .light { parts.append(f.kind.label) } else if !clean(object).isEmpty { parts.append(clean(object)) }
         parts.append(String(format: "%gs", f.exposure))
         if f.binX > 1 { parts.append("bin\(f.binX)") }
         parts.append(Self.stamp.string(from: f.start))
@@ -1317,7 +1337,8 @@ final class CameraModel: ObservableObject {
             if format.writesFITS { targets.append(base) }
             if format.writesPNG { targets.append(base.deletingPathExtension().appendingPathExtension("png")) }
         }
-        let meta = FrameMeta(object: object)
+        let meta = FrameMeta(object: f.kind == .light ? object : "", telescope: telescope, filter: filterName,
+                             focalLength: focalLength, plateScale: plateScale)
         let wantsPNG = targets.contains { $0.pathExtension.lowercased() == "png" }
         let map = colorMap
         let filter = smoothFilter, size = smoothSize
@@ -1433,8 +1454,7 @@ final class CameraModel: ObservableObject {
             f.camera.pixelX = (num("XPIXSZ") ?? 0) / Double(f.binX)
             f.camera.pixelY = (num("YPIXSZ") ?? num("XPIXSZ") ?? 0) / Double(f.binY)
             filePixelMicrons = num("XPIXSZ").map { $0 / Double(f.binX) }
-            if let k = r.header["IMAGETYP"]?.trimmingCharacters(in: CharacterSet(charactersIn: "' ")).lowercased(),
-               let kind = FrameKind(rawValue: k) { f.kind = kind }
+            if let k = r.header["IMAGETYP"].flatMap(FrameKind.init(imageType:)) { f.kind = k }
             f.bitDepth = min(max(int("BITDEPTH", 16), 1), 16)
             f.pixelFormat = text("PIXFMT") ?? ""
             show(f)

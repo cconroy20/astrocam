@@ -162,6 +162,14 @@ struct CoolingPanel: View {
     }
 }
 
+extension CameraModel {
+    /// The time the fields show: the camera's minimum for a bias, else the time set. Edits do not reach a bias.
+    var shownExposure: Binding<Double> {
+        Binding(get: { self.frameType == .bias ? self.minExposure : self.exposure },
+                set: { if self.frameType != .bias { self.exposure = $0 } })
+    }
+}
+
 struct ExposurePanel: View {
     @ObservedObject var model: CameraModel
     private var quick: [Double] {
@@ -171,23 +179,36 @@ struct ExposurePanel: View {
 
     var body: some View {
         Panel("Exposure") {
-            if model.wideExposure {
-                ChameleonExposure(model: model)
-            } else {
-                HStack(spacing: 6) {
-                    Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                    NumberField(title: "s", value: $model.exposure, width: 76, minimum: model.minExposure)
-                    Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
-                }
-                .help("Exposure time in seconds")
+            HStack(spacing: 6) {
+                Text("Type").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                Segmented(selection: $model.frameType, options: FrameKind.allCases.map { ($0, $0.label) })
+                    .disabled(model.running)
             }
-            HStack(spacing: 4) {
-                ForEach(quick, id: \.self) { q in
-                    Button(q < 0.001 ? String(format: "%.0f µ", q * 1e6) : q < 1 ? String(format: "%g", q) : String(format: "%.0f", q)) { model.exposure = q }
-                        .buttonStyle(ChipStyle(selected: model.exposure == q))
-                        .help(q < 0.001 ? String(format: "%.0f µs", q * 1e6) : "\(String(format: "%g", q)) s")
+            .help("What the frames are. Dark and bias close the shutter on a camera that has one; a bias uses the shortest exposure. The type goes in the file name and the IMAGETYP keyword.")
+            if model.needsCap {
+                Text("Cap the lens: this camera has no shutter.")
+                    .font(.system(size: 12.5)).foregroundStyle(Theme.warn)
+            }
+            Group {
+                if model.wideExposure {
+                    ChameleonExposure(model: model)
+                } else {
+                    HStack(spacing: 6) {
+                        Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                        NumberField(title: "s", value: model.shownExposure, width: 76, minimum: model.minExposure)
+                        Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
+                    }
+                    .help(model.frameType == .bias ? "A bias uses the camera's shortest exposure" : "Exposure time in seconds")
+                }
+                HStack(spacing: 4) {
+                    ForEach(quick, id: \.self) { q in
+                        Button(q < 0.001 ? String(format: "%.0f µ", q * 1e6) : q < 1 ? String(format: "%g", q) : String(format: "%.0f", q)) { model.exposure = q }
+                            .buttonStyle(ChipStyle(selected: model.shownExposure.wrappedValue == q))
+                            .help(q < 0.001 ? String(format: "%.0f µs", q * 1e6) : "\(String(format: "%g", q)) s")
+                    }
                 }
             }
+            .disabled(model.frameType == .bias)
             Toggle("Subframe", isOn: $model.useSubframe).font(.system(size: 13.5))
                 .help("Read out only part of the sensor. x, y, width and height are in sensor pixels. Drag the dashed outline on the image to move it, or its edges to resize it.")
             if model.useSubframe {
@@ -242,7 +263,7 @@ struct ExposureProgressView: View {
     @ObservedObject var model: CameraModel
     var body: some View {
         let p = model.progress
-        let total = max(model.exposure, model.minExposure)
+        let total = model.effectiveExposure
         let fraction: Double = switch p.phase {
         case .exposing: 1 - min(1, p.remaining / total)
         case .downloading, .reading: Double(p.download) / 100
@@ -349,7 +370,25 @@ struct SavingPanel: View {
             HStack(spacing: 6) {
                 Text("Object").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
                 TextField("", text: $model.object).textFieldStyle(.roundedBorder)
-            }.font(.system(size: 13.5)).help("Object name for lights: goes in the file name and the OBJECT keyword")
+            }.font(.system(size: 13.5)).help("Object name for lights: goes in the file name and the OBJECT keyword. Darks, biases and flats are named for their type.")
+            HStack(spacing: 6) {
+                Text("Scope").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+                DraftText(title: "", value: $model.telescope)
+            }.font(.system(size: 13.5)).help("Telescope name for the TELESCOP keyword. Press Return or click away to set it.")
+            HStack(spacing: 6) {
+                Text("Filter").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+                DraftText(title: "", value: $model.filterName)
+            }.font(.system(size: 13.5)).help("Filter name for the FILTER keyword. Press Return or click away to set it.")
+            HStack(spacing: 6) {
+                Text("Focal").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+                DraftText(title: "mm", value: Binding(
+                    get: { model.focalLength > 0 ? String(format: "%g", model.focalLength) : "" },
+                    set: { t in
+                        if t.isEmpty { model.focalLength = 0 }
+                        else if let v = Double(t.replacingOccurrences(of: ",", with: ".")), v.isFinite, v > 0, v < 100_000 { model.focalLength = v }
+                    }), width: 76)
+                Text("mm").foregroundStyle(.secondary)
+            }.font(.system(size: 13.5)).help("Focal length in millimeters, for the FOCALLEN keyword. With no plate scale set, the pixel scale in the file is worked out from it and the pixel size.")
             HStack {
                 Button("Save Frame") { model.save() }.buttonStyle(ChipStyle()).disabled(model.frame == nil)
                     .help(model.frame.map { "Save as " + model.fileName(for: $0).replacingOccurrences(of: ".fits", with: model.saveFormat == .fits ? ".fits" : model.saveFormat == .png ? ".png" : ".fits and .png") + " (⌘S)" } ?? "Save the frame shown (⌘S)")
@@ -461,13 +500,13 @@ struct ChameleonExposure: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                NumberField(title: unit, value: Binding(get: { model.exposure / scale }, set: { model.exposure = min(max($0 * scale, model.minExposure), model.maxExposure) }),
+                NumberField(title: unit, value: Binding(get: { model.shownExposure.wrappedValue / scale }, set: { model.shownExposure.wrappedValue = min(max($0 * scale, model.minExposure), model.maxExposure) }),
                             width: 76, format: .number.precision(.fractionLength(0...4)).grouping(.never))
                 Segmented(selection: $unit, options: [("µs", "µs"), ("ms", "ms"), ("s", "s")])
             }
             .help("Exposure time. The camera's range is \(String(format: "%g µs to %g s", model.minExposure * 1e6, model.maxExposure)).")
-            Slider(value: Binding(get: { log10(max(model.exposure, model.minExposure)) },
-                                  set: { model.exposure = min(max(pow(10, $0), model.minExposure), model.maxExposure) }),
+            Slider(value: Binding(get: { log10(max(model.shownExposure.wrappedValue, model.minExposure)) },
+                                  set: { model.shownExposure.wrappedValue = min(max(pow(10, $0), model.minExposure), model.maxExposure) }),
                    in: log10(model.minExposure)...log10(model.maxExposure))
                 .help("Exposure time on a log scale")
         }
