@@ -1,8 +1,8 @@
 # Astrocam
 
-A native macOS app for running Atik and FLIR/Teledyne Chameleon3 cameras. Each connected camera gets its own tab. The app finds cameras by itself, takes single frames or live streams, shows each frame with statistics and source measurement, and writes FITS and PNG files. It is written in Swift and SwiftUI. The camera layer calls Atik's own C library for Atik cameras and Aravis (an open GenICam library) for the Chameleon.
+A native macOS app for running Atik, ZWO ASI and FLIR/Teledyne Chameleon3 cameras. Each connected camera gets its own tab. The app finds cameras by itself, takes single frames or live streams, shows each frame with statistics and source measurement, and writes FITS and PNG files. It is written in Swift and SwiftUI. The camera layer calls Atik's own C library for Atik cameras, ZWO's ASI Camera SDK for ZWO cameras and Aravis (an open GenICam library) for the Chameleon.
 
-Checked on hardware: a Chameleon3 CM3-U3-31S4M (monochrome, 2048 × 1536, Sony IMX265, USB3 Vision) on a SuperSpeed link, 2026-12-30. The Atik path (the Apx26 of the earlier Atik Camera app, which this app grew from) has been built and run through the simulator only. No Atik camera was attached during this work.
+Checked on hardware: a Chameleon3 CM3-U3-31S4M (monochrome, 2048 × 1536, Sony IMX265, USB3 Vision) on a SuperSpeed link, 2026-12-30. A ZWO ASI6200MM Pro (Sony IMX455, mono, 9576 × 6388, 3.76 µm, USB3, cooled) was checked on 2026-12-30 with SDK 1.41. The Atik path (the Apx26 of the earlier Atik Camera app, which this app grew from) has been built and run through the simulator only. No Atik camera was attached during this work.
 
 ## Install for collaborators
 
@@ -18,7 +18,7 @@ The app asks for no permissions. It reaches the cameras through libusb, which ne
     ./build.sh            # build/Astrocam.app and build/Astrocam.dmg
     ./build.sh install    # the same, then copy the app to /Applications
 
-Requirements: an Apple Silicon Mac, Xcode or the Swift toolchain, and `brew install aravis pkg-config`. The script builds the release binaries, assembles the app by hand, and copies in Aravis, GLib, GObject, GIO, GModule, gettext, PCRE2 and libusb, together with Atik's library. It rewrites each install name to `@rpath`, checks with `otool -L` that nothing refers to Homebrew or the build tree, signs each library and then the app with an ad-hoc signature, and makes the disk image. Atik's library and Homebrew's libusb are both libusb 1.0 with compatibility version 7.0.0, so the app carries one copy, Homebrew's, which both libraries load.
+Requirements: an Apple Silicon Mac, Xcode or the Swift toolchain, and `brew install aravis pkg-config`. The script builds the release binaries, assembles the app by hand, and copies in Aravis, GLib, GObject, GIO, GModule, gettext, PCRE2 and libusb, together with Atik's and ZWO's libraries. ZWO's license (`ASICamera2-license.txt`, MIT style) goes in the app's Resources. It rewrites each install name to `@rpath`, checks with `otool -L` that nothing refers to Homebrew or the build tree, signs each library and then the app with an ad-hoc signature, and makes the disk image. Atik's library and Homebrew's libusb are both libusb 1.0 with compatibility version 7.0.0, so the app carries one copy, Homebrew's, which the Atik and ZWO libraries load. ZWO's library asks for compatibility 5.0.0 or newer and imports 24 libusb functions, all present in Homebrew's copy.
 
 `astrocheck` is a command-line smoke test built alongside the app:
 
@@ -27,9 +27,12 @@ Requirements: an Apple Silicon Mac, Xcode or the Swift toolchain, and `brew inst
     .build/release/astrocheck expose 0.02 a.fits # one 20 ms frame with min, max and mean; FITS copy
     .build/release/astrocheck exptest 0.001 0.005 0.02   # checks that the exposure read back matches the request
     .build/release/astrocheck live 0.01 100      # 100 frames of a live stream, with the frame rate
+    .build/release/astrocheck region 0.1 2 1000 1000 800 600   # one frame at bin 2 and a subframe
+    .build/release/astrocheck abort 10           # start a 10 s exposure, abort it, take a short one
+    .build/release/astrocheck cool 15 25         # ZWO: cool to 15 C for 25 s, then switch the cooler off
     .build/release/astrocheck sim                # simulated camera: FITS round trip and star measurement
 
-Set `ASTRO_CAMERA=N` to pick a camera other than the first. `format` and `longexp` are two more commands for checking pixel formats and long exposures.
+Set `ASTRO_CAMERA=N` to pick a camera other than the first. `ASTRO_SUB=x,y,w,h` and `ASTRO_BIN=n` give `live` a subframe and a bin. `format` and `longexp` are two more commands for checking pixel formats and long exposures.
 
 ## Cameras and tabs
 
@@ -46,13 +49,13 @@ The window keeps the layout of the Atik Camera app: the camera controls on the l
 The left column holds, from the top:
 
 - Camera: model, sensor size, and for a Chameleon the USB link speed and the pixel format. A link below SuperSpeed shows a warning, because the frame rate then falls to a fraction of the camera's maximum.
-- Cooling (Atik): sensor temperature, cooler state and power, a setpoint, and Cool and Warm Up.
+- Cooling (Atik and ZWO): sensor temperature, cooler state and power, a setpoint, and Cool and Warm Up. The ZWO SDK has no gentle ramp, so Warm Up switches a ZWO's cooler off at once.
 - Temperature (Chameleon): the camera body's own temperature (the camera has no cooler) and the frame rate measured while a loop runs.
 - Simulator (simulated camera only): the scene (stars, galaxies, a backlit dot grid, a flat field, a dark frame) and its settings.
-- Gain/offset (Atik, collapsed at first): the presets low, medium and high, or a custom gain and offset.
+- Gain/offset (Atik and ZWO, collapsed at first): for an Atik, the presets low, medium and high, or a custom gain and offset. For a ZWO, the SDK's two presets (Highest DR and Lowest read noise, with their offsets) or a custom gain (0 to 700) and offset (0 to 200). The app saves a ZWO's gain and offset and sends them at each connection, since the camera forgets them when it loses power.
 - Gain (Chameleon): gain in dB, 0 to 48, with a field and a slider, and the black level in percent. Auto gain and auto exposure are switched off at connection, so the values asked for are the values used.
 - All camera options (collapsed at first). For an Atik camera: what the camera reports, the readout mode, the SDK's hot-pixel removal and the camera's option table. For a Chameleon: the pixel format (Mono8, Mono12p, Mono12Packed, Mono16), a frame-rate limit, whether binning adds or averages pixels, and mirroring in X and Y.
-- Exposure: the time, quick values, a subframe, the number of frames and the gap between them. For a Chameleon the time is a field in µs, ms or s with a log slider, binning of 1× to 4× is a button row, and a loop is a live stream. Expose takes the set number of frames. Loop runs until Stop. A drag inside the dashed subframe outline on the image moves the region, and a drag on an edge or corner resizes it. A Chameleon rounds the region to its own steps (offsets of 2, widths of 8, heights of 2 pixels).
+- Exposure: the time, quick values, a subframe, the number of frames and the gap between them. For a Chameleon or a ZWO the time is a field in µs, ms or s with a log slider, binning of 1× to 4× is a button row, and a loop is a live stream (video mode on a ZWO). Expose takes the set number of frames. Loop runs until Stop. A drag inside the dashed subframe outline on the image moves the region, and a drag on an edge or corner resizes it. A Chameleon rounds the region to its own steps (offsets of 2, widths of 8, heights of 2 pixels). A ZWO takes widths in multiples of 8 and heights in multiples of 2, counted in binned pixels, and the app keeps offsets even.
 - Save file (collapsed at first): the format, automatic saving of each frame, the folder, a folder for each night, and a file prefix and object name. FITS holds the data. PNG holds the frame as displayed, at full resolution. Both writes the two files under one name.
 
 The image fills the middle. Scrolling (wheel or trackpad) or a pinch zooms about the pointer. A click and drag moves the frame, and a double click fits the frame to the window. Above the image sit three labeled rows. Stretch sets the curve from the black level to the white level: linear, square root, squared (which brings out the bright end), asinh, log, or histogram equalization (Hist eq, which follows the frame's histogram so that each display shade covers roughly the same number of pixels). The row also holds Smooth, a grid (lines every set number of sensor pixels, spacing adjustable) and Fit. Smooth filters the displayed image with a box (mean over a square of radius r), a Gaussian (σ in pixels) or a median (3 × 3 or 5 × 5). Smoothing applies to the display and to PNG files only; the pixel readout, statistics, source measurements and FITS files use the raw data. Range sets how the black and white levels are chosen: percentile ranges, Astro (black 2.5σ below the median background, white 10σ above it, much like zscale in DS9), min to max, or manual. Beside it, Adapt lets each new frame set its own levels with the chosen range. Fixed keeps the current levels for new frames, so frames of different exposures can be compared. Color holds the color map (gray, heat, ice and rainbow as buttons; Other opens a menu of 26 more, from DS9, matplotlib and CMasher), a color bar from the black level to the white level, and Invert. With Manual levels, a sideways drag on the bar moves both levels, an upward drag narrows the range, and a downward drag widens it. The status bar gives the position and value of the pixel under the pointer. While a source is followed, the status bar also shows its FWHM, the number to watch while focusing. At its right end a units switch sets how positions and sizes are shown: sensor pixels, microns on the sensor, or arcseconds on the sky. The units apply to the pointer position, the grid spacing, the box size, and the source's position, FWHM, profile and plot. Microns use the pixel size the camera reports (or the XPIXSZ card of an opened file). Arcseconds use a plate scale in arcseconds per sensor pixel, which the user enters beside the switch; until it is set, lengths stay in pixels. In microns and arcseconds, positions are measured from the sensor's corner. The subframe fields stay in sensor pixels, since the camera reads them that way.
@@ -67,6 +70,17 @@ The right column shows the display levels and the background, then the frame sta
 
 File > Open FITS (⌘O) shows a saved frame: any 2-D FITS image with BITPIX 8, 16, 32, −32 or −64, with BSCALE and BZERO applied. Values outside 0–65535, and floating-point images that run from 0 to 1, are rescaled to fill 0–65535, and the log says so. The Image menu holds Fit to Window (⌘0), Reset Display (⇧⌘R: Astro levels that adapt to each frame, linear stretch, gray, no smoothing), Show Annulus (⇧⌘A), Clear Source (⌘K) and Clear Box (⇧⌘K). When a cooler is on, quitting asks whether to warm the cameras up first.
 
+## ZWO notes
+
+- The camera is read through ZWO's ASI Camera SDK 1.41, the Apple silicon build from INDI's indi-3rdparty (`Vendor/lib/libASICamera2.dylib`). Only one program can hold the camera. The SDK names cameras by index, so the app identifies each one by its serial number, which the SDK gives only for an open camera. A scan opens each new camera once, briefly, and remembers the serial until the number of cameras changes.
+- Frames are RAW16. On the ASI6200 the counts span 0 to 65535. A full 9576 × 6388 frame takes about 1.05 s to read out over SuperSpeed, so a short single exposure takes that long. Exposures measured on 2026-12-30: 1 ms, 10 ms, 100 ms, 1 s and 5 s read back exactly, and the mean above the bias grew in proportion.
+- Loop uses the SDK's video mode, which overlaps exposure and readout. Measured full frame at 10 ms: 2.1 frames/s, against about 0.95 frames/s for repeated single exposures. A 1600 × 1200 subframe ran at 10.5 frames/s. At 1 s the full frame gave 0.7 frames/s. A change of bin or subframe needs a new Loop.
+- The range is 32 µs to 2000 s, gain 0 to 700 and offset 0 to 200. Auto exposure, auto gain and auto bandwidth are switched off at connection. The advanced section holds the USB bandwidth (40 to 100 percent), high-speed mode, hardware binning, flip and the anti-dew heater. With hardware binning off, a binned frame is averaged by the SDK.
+- A single exposure that is aborted returns a partial image from the SDK. The app discards it.
+- The SDK reports 0 for the temperature until its first read, a second or two after opening. The panel shows a dash until then. The cooler reached 19.3 °C from 23.4 °C with a 15 °C target in 40 s at 10 percent power.
+- EGAIN in the FITS header is the SDK's electrons per count at the gain of the frame (0.78 at gain 0, 0.247 at 100, 0.078 at 200 on the ASI6200). It is the SDK's own figure and was not measured here. It is left out of binned frames.
+- The camera has no shutter, so darks and biases need the lens capped.
+
 ## Chameleon notes
 
 - The camera is read through Aravis 0.8, restricted to USB3 Vision. GigE Vision discovery is off, so macOS does not ask for local-network access.
@@ -80,16 +94,17 @@ File > Open FITS (⌘O) shows a saved frame: any 2-D FITS image with BITPIX 8, 1
 
 File names combine the prefix, the object, the exposure and the UTC start time, for example `M42_30s_20261229T034512.120.fits`. With "A folder for each night" on, the files go in a subfolder named for the local date of the evening the night began, so a night that runs past midnight stays in one folder. The default folder is `~/Documents/Astrocam`.
 
-The FITS files hold 16-bit unsigned data (BITPIX 16, BZERO 32768) with DATE-OBS, EXPTIME, IMAGETYP, OBJECT, INSTRUME, CAMSER, DRIVER (`atik` or `aravis`), binning, subframe origin and pixel size. Atik files add the sensor temperature and setpoint, the gain mode with gain and offset, the readout speed and the SDK version. Chameleon files add BITDEPTH, ADCBITS, PIXFMT, GAIN in dB, BLKLEVEL, DEVTEMP, MIRROR when set, and the Aravis version. Row 0 of the camera's buffer is the first row in the file. The app shows that row at the top of the screen. DS9 and most FITS viewers put the first row at the bottom and show the frame flipped vertically. Siril reads the header's ROWORDER = 'TOP-DOWN' card and shows the frame upright.
+The FITS files hold 16-bit unsigned data (BITPIX 16, BZERO 32768) with DATE-OBS, EXPTIME, IMAGETYP, OBJECT, INSTRUME, CAMSER, DRIVER (`atik`, `aravis` or `zwo`), binning, subframe origin and pixel size. Atik files add the sensor temperature and setpoint, the gain mode with gain and offset, the readout speed and the SDK version. ZWO files add the sensor temperature and setpoint, GAIN and OFFSET (the camera's own units), EGAIN, BITDEPTH, ADCBITS, PIXFMT and the SDK version. Chameleon files add BITDEPTH, ADCBITS, PIXFMT, GAIN in dB, BLKLEVEL, DEVTEMP, MIRROR when set, and the Aravis version. Row 0 of the camera's buffer is the first row in the file. The app shows that row at the top of the screen. DS9 and most FITS viewers put the first row at the bottom and show the frame flipped vertically. Siril reads the header's ROWORDER = 'TOP-DOWN' card and shows the frame upright.
 
 ## Layout
 
 - `Sources/CAtik`: the Atik C headers, as a Swift module
+- `Sources/CASI`: the ZWO ASI C header, as a Swift module
 - `Sources/CAravis`: the Aravis header and module map (flags come from pkg-config)
-- `Sources/AstroCore`: the camera layer (`Camera.swift` types and protocol, `Aravis.swift`, `Advanced.swift` for the Atik SDK camera, `Simulated.swift`, `Devices.swift`), FITS reading and writing, statistics, star measurement and display rendering
+- `Sources/AstroCore`: the camera layer (`Camera.swift` types and protocol, `Aravis.swift`, `ZWO.swift`, `Advanced.swift` for the Atik SDK camera, `Simulated.swift`, `Devices.swift`), FITS reading and writing, statistics, star measurement and display rendering
 - `Sources/Astrocam`: the SwiftUI app (`Sessions.swift` holds the tabs and the scan, `Model.swift` is the state of one tab)
 - `Sources/astrocheck`: the command-line smoke test
-- `Vendor/lib`: Atik's arm64 library (from INDI's indi-3rdparty/libatik, SDK 2025.11.11) and libusb, with @rpath install names
+- `Vendor/lib`: Atik's arm64 library (from INDI's indi-3rdparty/libatik, SDK 2025.11.11), ZWO's (indi-3rdparty/libasi, SDK 1.41) and libusb, with @rpath install names
 - `tools/make_icon.swift`: draws the app icon
 
 For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` draws the window into a PNG and quits. `ASTRO_SIM=1` opens a simulator tab and takes a frame, `ASTRO_SIM2=1` opens a second simulator tab (with `ASTRO_SCENE2` and `ASTRO_EXP2`), `ASTRO_WITH_CAMERAS=1` also scans for cameras, `ASTRO_LOOP=1` loops, `ASTRO_TAB=N` brings tab N to the front, and `ASTRO_OPEN=file.fits` opens a file. `App.swift` lists the others.
@@ -97,6 +112,7 @@ For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` dr
 ## Known limits
 
 - Two cameras at once has been run with two simulator tabs and with a Chameleon and a simulator tab. Two real cameras were not tried. Aravis opens each USB3 Vision camera as its own device, and the app gives each camera its own queue. The Atik SDK keeps a global device list, and its behavior with two cameras open is not known. The scan skips a library while one of its cameras is exposing, so a second camera of the same kind plugged in during a run appears after the run stops.
+- The ZWO path was run with one camera. Two ZWO cameras, and hot-plugging one while another is open, were not tried. The SDK's camera index can change when the list changes, which the app handles by matching serial numbers when it opens a camera.
 - The Atik path was not run on hardware here.
 - The Chameleon's hardware triggers, user sets and color formats are not supported. Only the monochrome formats are converted.
 - Background removal treats 65535 as saturated, so on 8-bit and 12-bit frames it does not keep saturated pixels at full scale.
