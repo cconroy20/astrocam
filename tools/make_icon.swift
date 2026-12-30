@@ -1,4 +1,4 @@
-// Draws the Atik Camera icon (1024 px PNG).
+// Draws the Astrocam icon (1024 px PNG).
 //   swift make_icon.swift out.png
 // A front view of a round Atik camera body (dark red) with a black sensor window, on the Shortlist navy tile.
 // Palette: navy tile, Atik red #7A1E24, sky blue #58C4FF, amber #FFB547.

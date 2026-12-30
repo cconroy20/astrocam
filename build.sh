@@ -1,17 +1,67 @@
 #!/bin/zsh
-# Builds "Atik Camera.app" (Apple Silicon; Atik's macOS library is arm64 only) and installs it in /Applications.
-#   ./build.sh
+# Builds Astrocam.app and Astrocam.dmg (Apple Silicon only, ad-hoc signed).
+#   ./build.sh            build/Astrocam.app and build/Astrocam.dmg
+#   ./build.sh install    the same, then copy the app to /Applications (or ~/Applications)
+# Needs Homebrew's aravis (brew install aravis pkg-config). Aravis, GLib and every other Homebrew library the app
+# loads are copied into the app, and so is Atik's library, so the app needs nothing from Homebrew at run time.
 set -e
 cd "${0:A:h}"
-swift build -c release --product AtikCamera
-swift build -c release --product atikcheck
-BIN="$(swift build -c release --product AtikCamera --show-bin-path)/AtikCamera"
-APP="build/Atik Camera.app"
-rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
-cp "$BIN" "$APP/Contents/MacOS/AtikCamera"
-# The Atik library and the libusb it needs travel inside the app, so no Homebrew is needed at run time.
-cp Vendor/lib/libatikcameras.dylib Vendor/lib/libusb-1.0.0.dylib "$APP/Contents/Frameworks/"
-install_name_tool -delete_rpath "$PWD/Vendor/lib" "$APP/Contents/MacOS/AtikCamera" 2>/dev/null || true
+export PATH=/opt/homebrew/bin:$PATH
+[[ $(uname -m) == arm64 ]] || { echo "Apple Silicon only"; exit 1; }
+swift build -c release --arch arm64 --product Astrocam
+swift build -c release --arch arm64 --product astrocheck
+BINDIR="$(swift build -c release --arch arm64 --product Astrocam --show-bin-path)"
+APP=build/Astrocam.app
+FW="$APP/Contents/Frameworks"
+rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$FW"
+cp "$BINDIR/Astrocam" "$APP/Contents/MacOS/Astrocam"
+EXE="$APP/Contents/MacOS/Astrocam"
+# The development rpath into Vendor/ has no place in the bundle.
+install_name_tool -delete_rpath "$PWD/Vendor/lib" "$EXE" 2>/dev/null || true
+
+# --- Libraries -------------------------------------------------------------------------------------------------
+# Walk the load commands of the program and of Atik's library. Each dependency that is not part of macOS is copied
+# to Contents/Frameworks under its own file name, given the install name @rpath/NAME, and the load command that
+# named it is rewritten the same way. The walk repeats on each copy, so the whole tree arrives. Atik's libusb and
+# Homebrew's are both libusb-1.0.0.dylib with compatibility version 7.0.0; the app carries one copy, Homebrew's,
+# and Atik's library loads it through @rpath.
+cp Vendor/lib/libatikcameras.dylib "$FW/"
+typeset -A done_
+queue=("$EXE" "$FW/libatikcameras.dylib")
+resolve() {   # NAME-or-PATH -> real path of a library outside macOS
+  local d=$1
+  case $d in
+    @rpath/libusb-1.0.0.dylib) d=/opt/homebrew/opt/libusb/lib/libusb-1.0.0.dylib ;;
+    @rpath/*) [[ -f "Vendor/lib/${d#@rpath/}" ]] && d="Vendor/lib/${d#@rpath/}" || d="$FW/${d#@rpath/}" ;;
+  esac
+  print -r -- ${d:A}
+}
+while (( ${#queue} )); do
+  f=${queue[1]}; queue=("${(@)queue[2,-1]}")
+  [[ -n ${done_[$f]} ]] && continue; done_[$f]=1
+  for dep in ${(f)"$(otool -L "$f" | tail -n +2 | awk '{print $1}')"}; do
+    case $dep in /usr/lib/*|/System/*) continue ;; esac
+    [[ $dep == @executable_path/* || $dep == @loader_path/* ]] && continue
+    name=${dep:t}
+    [[ $dep == @rpath/libatikcameras.dylib || $name == ${f:t} ]] && { [[ $f == "$FW/$name" ]] && continue; }
+    if [[ ! -f "$FW/$name" ]]; then
+      src=$(resolve "$dep")
+      [[ -f $src ]] || { echo "cannot find $dep (needed by $f)"; exit 1; }
+      cp "$src" "$FW/$name"; chmod u+w "$FW/$name"
+      install_name_tool -id "@rpath/$name" "$FW/$name"
+    fi
+    [[ $dep == "@rpath/$name" ]] || install_name_tool -change "$dep" "@rpath/$name" "$f"
+    queue+=("$FW/$name")
+  done
+done
+# Homebrew libraries carry rpaths of their own; drop any that point into Homebrew or the build tree.
+for f in "$EXE" "$FW"/*.dylib; do
+  for rp in ${(f)"$(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}')"}; do
+    case $rp in /opt/homebrew*|/Users/*|/usr/local*) install_name_tool -delete_rpath "$rp" "$f" ;; esac
+  done
+done
+
+# --- Icon and Info.plist ---------------------------------------------------------------------------------------
 if [[ ! -f build/AppIcon.icns || tools/make_icon.swift -nt build/AppIcon.icns ]]; then
   T=$(mktemp -d); swift tools/make_icon.swift "$T/icon.png"
   mkdir "$T/AppIcon.iconset"
@@ -22,20 +72,27 @@ if [[ ! -f build/AppIcon.icns || tools/make_icon.swift -nt build/AppIcon.icns ]]
   iconutil -c icns "$T/AppIcon.iconset" -o build/AppIcon.icns; rm -rf "$T"
 fi
 cp build/AppIcon.icns "$APP/Contents/Resources/"
+# The newest macOS version any bundled library was built for sets the minimum.
+MINOS=14.0
+for f in "$EXE" "$FW"/*.dylib; do
+  m=$(vtool -show-build "$f" | awk '/minos/{print $2}' | head -1)
+  [[ -n $m ]] && [[ $(printf '%s\n%s\n' "$MINOS" "$m" | sort -V | tail -1) == "$m" ]] && MINOS=$m
+done
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PLIST-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleExecutable</key><string>AtikCamera</string>
-  <key>CFBundleIdentifier</key><string>local.atikcamera</string>
-  <key>CFBundleName</key><string>Atik Camera</string>
-  <key>CFBundleDisplayName</key><string>Atik Camera</string>
+  <key>CFBundleExecutable</key><string>Astrocam</string>
+  <key>CFBundleIdentifier</key><string>local.astrocam</string>
+  <key>CFBundleName</key><string>Astrocam</string>
+  <key>CFBundleDisplayName</key><string>Astrocam</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleVersion</key><string>$(git rev-list --count HEAD 2>/dev/null || echo 1)</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>$MINOS</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key><array><dict>
@@ -45,10 +102,31 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   </dict></array>
 </dict></plist>
 PLIST
-codesign --force -s - "$APP/Contents/Frameworks/libusb-1.0.0.dylib" "$APP/Contents/Frameworks/libatikcameras.dylib"
+sed -i '' 's#PLIST-1.0.dtd#PropertyList-1.0.dtd#' "$APP/Contents/Info.plist"
+
+# --- Check, sign, package --------------------------------------------------------------------------------------
+bad=0
+for f in "$EXE" "$FW"/*.dylib; do
+  if otool -L "$f" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|/Users/|/Cellar/' >/dev/null; then
+    echo "outside reference in $f:"; otool -L "$f" | grep -E '/opt/homebrew|/usr/local|/Users/|/Cellar/'; bad=1
+  fi
+done
+(( bad == 0 )) || exit 1
+echo "$(ls "$FW" | wc -l | tr -d ' ') libraries in the app; none loads from outside it"
+# Inside out: libraries first, then the app.
+for f in "$FW"/*.dylib; do codesign --force -s - "$f"; done
 codesign --force -s - "$APP"
-# Install in /Applications (writable by admin accounts), else in ~/Applications.
-DEST=/Applications
-[[ -w $DEST ]] || { DEST=~/Applications; mkdir -p $DEST; }
-rm -rf "$DEST/Atik Camera.app"; ditto "$APP" "$DEST/Atik Camera.app"
-echo "Installed $DEST/Atik Camera.app"
+codesign --verify --deep --strict "$APP"
+
+rm -rf build/dmg build/Astrocam.dmg
+mkdir -p build/dmg; cp -R "$APP" build/dmg/; ln -s /Applications build/dmg/Applications
+hdiutil create -volname Astrocam -srcfolder build/dmg -ov -format UDZO build/Astrocam.dmg >/dev/null
+rm -rf build/dmg
+echo "Built $APP and build/Astrocam.dmg ($(du -sh "$APP" | cut -f1) app, $(du -sh build/Astrocam.dmg | cut -f1) disk image)"
+
+if [[ $1 == install ]]; then
+  DEST=/Applications
+  [[ -w $DEST ]] || { DEST=~/Applications; mkdir -p $DEST; }
+  rm -rf "$DEST/Astrocam.app"; ditto "$APP" "$DEST/Astrocam.app"
+  echo "Installed $DEST/Astrocam.app"
+fi
