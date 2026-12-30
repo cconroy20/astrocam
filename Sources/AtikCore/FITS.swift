@@ -1,0 +1,226 @@
+import Foundation
+
+// A minimal FITS writer: one 16-bit image HDU, unsigned data stored as signed with BZERO = 32768,
+// big-endian, 80-character cards in 2880-byte blocks. Row 0 of the camera buffer is written first
+// (FITS row 1), the same order the Python driver uses.
+
+public enum FITSValue {
+    case int(Int), double(Double, Int), string(String), bool(Bool)
+}
+
+public struct FITSCard {
+    public let key: String, value: FITSValue?, comment: String
+    public init(_ key: String, _ value: FITSValue?, _ comment: String = "") {
+        self.key = key; self.value = value; self.comment = comment
+    }
+
+    var text: String {
+        let k = key.uppercased().padding(toLength: 8, withPad: " ", startingAt: 0)
+        guard let value else { return pad(k + "  " + comment) }
+        var v: String
+        switch value {
+        case .int(let i): v = String(i).leftPad(20)
+        case .double(let d, let places): v = String(format: "%.\(places)f", d).leftPad(20)
+        case .bool(let b): v = (b ? "T" : "F").leftPad(20)
+        case .string(let s):
+            // Quotes double inside a FITS string, and the closing quote must land by column 80.
+            var body = String(s.replacingOccurrences(of: "'", with: "''").prefix(68))
+            if body.reversed().prefix(while: { $0 == "'" }).count % 2 == 1 { body.removeLast() }   // a split '' pair
+            let q = "'" + body.padding(toLength: max(8, body.count), withPad: " ", startingAt: 0) + "'"
+            v = q.padding(toLength: max(20, q.count), withPad: " ", startingAt: 0)
+        }
+        var line = k + "= " + v
+        if !comment.isEmpty { line += " / " + comment }
+        return pad(line)
+    }
+
+    private func pad(_ s: String) -> String {
+        let ascii = String(s.unicodeScalars.map { $0.isASCII ? Character($0) : "?" })
+        return String(ascii.prefix(80)).padding(toLength: 80, withPad: " ", startingAt: 0)
+    }
+}
+
+private extension String {
+    func leftPad(_ n: Int) -> String { count >= n ? self : String(repeating: " ", count: n - count) + self }
+}
+
+public struct FrameMeta {
+    public var object = ""
+    public var observer = ""
+    public var extra: [FITSCard] = []
+    public init(object: String = "", observer: String = "", extra: [FITSCard] = []) {
+        self.object = object; self.observer = observer; self.extra = extra
+    }
+}
+
+public enum FITS {
+    static let utc: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
+        return f
+    }()
+
+    /// A header date such as '2026-12-29T03:14:15.926', with or without the fraction.
+    public static func date(_ value: String) -> Date? {
+        let t = value.trimmingCharacters(in: CharacterSet(charactersIn: "' "))
+        if let d = utc.date(from: t) { return d }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f.date(from: String(t.prefix(19)))
+    }
+
+    public static func cards(_ f: Frame, meta: FrameMeta) -> [FITSCard] {
+        var c: [FITSCard] = [
+            FITSCard("SIMPLE", .bool(true), "conforms to FITS standard"),
+            FITSCard("BITPIX", .int(16), "16-bit integers"),
+            FITSCard("NAXIS", .int(2)),
+            FITSCard("NAXIS1", .int(f.width)),
+            FITSCard("NAXIS2", .int(f.height)),
+            FITSCard("BZERO", .int(32768), "data are unsigned 16-bit"),
+            FITSCard("BSCALE", .int(1)),
+            FITSCard("ROWORDER", .string("TOP-DOWN"), "first row is the top of the image"),
+            FITSCard("DATE-OBS", .string(utc.string(from: f.start)), "UTC at exposure start"),
+            FITSCard("EXPTIME", .double(f.exposure, 4), "s"),
+            FITSCard("IMAGETYP", .string(f.kind.label)),
+        ]
+        if !meta.object.isEmpty { c.append(FITSCard("OBJECT", .string(meta.object))) }
+        if !meta.observer.isEmpty { c.append(FITSCard("OBSERVER", .string(meta.observer))) }
+        let cam = f.camera
+        c += [
+            FITSCard("INSTRUME", .string(cam.model.isEmpty ? "Atik" : cam.model)),
+            FITSCard("CAMSER", .string(cam.serial), "camera serial number"),
+            FITSCard("XBINNING", .int(f.binX)),
+            FITSCard("YBINNING", .int(f.binY)),
+            FITSCard("XORGSUBF", .int(f.x), "subframe origin, unbinned pixels"),
+            FITSCard("YORGSUBF", .int(f.y), "subframe origin, unbinned pixels"),
+            FITSCard("XPIXSZ", .double(cam.pixelX * Double(f.binX), 3), "micron, binned"),
+            FITSCard("YPIXSZ", .double(cam.pixelY * Double(f.binY), 3), "micron, binned"),
+        ]
+        if let t = f.temperature { c.append(FITSCard("CCD-TEMP", .double(t, 2), "C, sensor at exposure start")) }
+        if let s = f.setpoint { c.append(FITSCard("SET-TEMP", .double(s, 2), "C, cooler setpoint")) }
+        if let g = f.gain {
+            let a = g.active
+            c += [FITSCard("GAINMODE", .string(g.mode.rawValue)),
+                  FITSCard("GAIN", .int(a.gain), "camera gain setting"),
+                  FITSCard("OFFSET", .int(a.offset), "camera offset setting")]
+        }
+        if let r = f.speed { c.append(FITSCard("READOUT", .string(r.short), "exposure speed mode")) }
+        if f.kind.closed { c.append(FITSCard("COMMENT", nil, "No shutter: the lens must be capped for a dark or bias.")) }
+        c += meta.extra
+        c.append(FITSCard("SWCREATE", .string("Atik Camera (Swift)"), "software"))
+        c.append(FITSCard("SDKVER", .int(cam.sdkVersion), "Atik SDK version"))
+        return c
+    }
+
+    public static func data(_ f: Frame, meta: FrameMeta = FrameMeta()) -> Data {
+        var header = cards(f, meta: meta).map(\.text).joined()
+        header += "END".padding(toLength: 80, withPad: " ", startingAt: 0)
+        while header.utf8.count % 2880 != 0 { header += " " }
+        var out = Data(header.utf8)
+        var body = [UInt8](repeating: 0, count: f.pixels.count * 2)
+        f.pixels.withUnsafeBufferPointer { src in
+            body.withUnsafeMutableBufferPointer { dst in
+                for i in 0..<src.count {
+                    let v = src[i] ^ 0x8000              // subtract BZERO
+                    dst[2 * i] = UInt8(v >> 8)
+                    dst[2 * i + 1] = UInt8(v & 0xFF)
+                }
+            }
+        }
+        out.append(contentsOf: body)
+        let pad = (2880 - out.count % 2880) % 2880
+        out.append(Data(count: pad))
+        return out
+    }
+
+    public static func write(_ f: Frame, to url: URL, meta: FrameMeta = FrameMeta()) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data(f, meta: meta).write(to: url, options: .atomic)
+    }
+
+    /// Reads a 2-D FITS image (or a cube's first plane when NAXIS3 is 1): BITPIX 8, 16, 32, −32 or −64,
+    /// with BSCALE and BZERO applied. Values outside 0–65535, and floating-point images whose largest value
+    /// is 1 or less, are rescaled linearly to fill 0–65535; the header then carries RESCALED = T.
+    public static func read(_ url: URL) throws -> (header: [String: String], width: Int, height: Int, pixels: [UInt16]) {
+        let d = try Data(contentsOf: url)
+        var header: [String: String] = [:]
+        var pos = 0, done = false
+        while !done && pos + 2880 <= d.count {
+            for i in 0..<36 {
+                let card = String(decoding: d[(pos + 80 * i)..<(pos + 80 * i + 80)], as: UTF8.self)
+                let key = card.prefix(8).trimmingCharacters(in: .whitespaces)
+                if key == "END" { done = true; break }
+                if card.dropFirst(8).hasPrefix("= ") {
+                    var v = String(card.dropFirst(10))
+                    if let slash = v.range(of: " /"), !v.trimmingCharacters(in: .whitespaces).hasPrefix("'") { v = String(v[..<slash.lowerBound]) }
+                    header[key] = v.trimmingCharacters(in: .whitespaces)
+                }
+            }
+            pos += 2880
+        }
+        guard done else { throw AtikError("not a FITS file: no END card") }
+        func int(_ k: String) -> Int? { header[k].flatMap { Int($0) } }
+        let bitpix = int("BITPIX") ?? 0
+        guard [8, 16, 32, -32, -64].contains(bitpix) else { throw AtikError("BITPIX \(bitpix) is not an image type") }
+        let naxis = int("NAXIS") ?? 0
+        guard naxis >= 2, let w = int("NAXIS1"), let h = int("NAXIS2"), w > 0, h > 0 else {
+            throw AtikError("the primary HDU holds no 2-D image")
+        }
+        for k in stride(from: 3, through: naxis, by: 1) where (int("NAXIS\(k)") ?? 1) != 1 {
+            throw AtikError("the image is a cube; only 2-D images can be opened")
+        }
+        let (n, o1) = w.multipliedReportingOverflow(by: h)
+        guard !o1, n <= 1 << 28 else { throw AtikError("the image is too large") }
+        let bytes = abs(bitpix) / 8
+        guard d.count >= pos + n * bytes else { throw AtikError("FITS file is truncated") }
+        let zero = header["BZERO"].flatMap { Double($0) } ?? 0
+        let scale = header["BSCALE"].flatMap { Double($0) } ?? 1
+
+        // The common case, this app's own files: unsigned 16-bit as signed with BZERO 32768, read exactly.
+        if bitpix == 16, scale == 1, zero == 32768 || zero == 0 {
+            var px = [UInt16](repeating: 0, count: n)
+            let z = Int(zero)
+            var clipped = false
+            d.withUnsafeBytes { raw in
+                let b = raw.bindMemory(to: UInt8.self)
+                for i in 0..<n {
+                    let v = Int(Int16(bitPattern: UInt16(b[pos + 2 * i]) << 8 | UInt16(b[pos + 2 * i + 1]))) + z
+                    if v < 0 { clipped = true }
+                    px[i] = UInt16(clamping: v)
+                }
+            }
+            if !clipped { return (header, w, h, px) }
+        }
+
+        // Everything else goes through physical values in Double.
+        var v = [Double](repeating: 0, count: n)
+        d.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            func u32(_ j: Int) -> UInt32 { UInt32(b[j]) << 24 | UInt32(b[j + 1]) << 16 | UInt32(b[j + 2]) << 8 | UInt32(b[j + 3]) }
+            for i in 0..<n {
+                let j = pos + bytes * i
+                let r: Double
+                switch bitpix {
+                case 8: r = Double(b[j])
+                case 16: r = Double(Int16(bitPattern: UInt16(b[j]) << 8 | UInt16(b[j + 1])))
+                case 32: r = Double(Int32(bitPattern: u32(j)))
+                case -32: r = Double(Float(bitPattern: u32(j)))
+                default: r = Double(bitPattern: UInt64(u32(j)) << 32 | UInt64(u32(j + 4)))
+                }
+                v[i] = scale * r + zero
+            }
+        }
+        var lo = Double.infinity, hi = -Double.infinity
+        for x in v where x.isFinite { lo = min(lo, x); hi = max(hi, x) }
+        if !lo.isFinite { lo = 0; hi = 0 }
+        let rescale = lo < 0 || hi > 65535 || (bitpix < 0 && hi <= 1 && hi > lo)
+        let a = rescale ? lo : 0, k = rescale && hi > lo ? 65535 / (hi - lo) : 1
+        let px = v.map { x -> UInt16 in x.isFinite ? UInt16(min(max(((x - a) * k).rounded(), 0), 65535)) : 0 }
+        if rescale { header["RESCALED"] = "T" }
+        return (header, w, h, px)
+    }
+}
