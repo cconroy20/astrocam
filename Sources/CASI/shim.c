@@ -20,9 +20,16 @@ int ASILibraryLoaded(void) { pthread_once(&once, load); return lib != NULL; }
 const char *ASILibraryError(void) { pthread_once(&once, load); return err; }
 static void *sym(const char *name) { return ASILibraryLoaded() ? dlsym(lib, name) : NULL; }
 
+// The cached pointer is read and written atomically (the load itself is pthread_once), so tabs on different threads
+// may call at once; a failed lookup is not cached, and the call reports the FAIL value.
 // FN(return type, name, parameter list, argument list, value when the library is missing)
 #define FN(R, NAME, PARAMS, ARGS, FAIL) \
-    R NAME PARAMS { static R (*f) PARAMS; if (!f) f = sym(#NAME); return f ? f ARGS : (FAIL); }
+    R NAME PARAMS { \
+        static void *cached; \
+        void *p = __atomic_load_n(&cached, __ATOMIC_ACQUIRE); \
+        if (!p) { p = sym(#NAME); if (p) __atomic_store_n(&cached, p, __ATOMIC_RELEASE); } \
+        R (*f) PARAMS = (R (*) PARAMS)p; \
+        return f ? f ARGS : (FAIL); }
 
 FN(int, ASIGetNumOfConnectedCameras, (void), (), 0)
 FN(ASI_ERROR_CODE, ASIGetCameraProperty, (ASI_CAMERA_INFO *i, int n), (i, n), ASI_ERROR_GENERAL_ERROR)
@@ -46,3 +53,4 @@ FN(ASI_ERROR_CODE, ASIGetDataAfterExp, (int id, unsigned char *b, long n), (id, 
 FN(ASI_ERROR_CODE, ASIGetGainOffset, (int id, int *a, int *b, int *c, int *d), (id, a, b, c, d), ASI_ERROR_GENERAL_ERROR)
 FN(char *, ASIGetSDKVersion, (void), (), "")
 FN(ASI_ERROR_CODE, ASIGetSerialNumber, (int id, ASI_SN *s), (id, s), ASI_ERROR_GENERAL_ERROR)
+FN(ASI_ERROR_CODE, ASIGetDroppedFrames, (int id, int *n), (id, n), ASI_ERROR_GENERAL_ERROR)

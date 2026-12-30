@@ -41,22 +41,28 @@ public struct ZWOState: Sendable {
     public var flip = 0
 }
 
-func zcheck(_ code: Int32, _ what: String) throws {
-    if code != 0 {
-        let names = ["OK", "invalid index", "invalid ID", "invalid control type", "camera closed", "camera removed",
+let zwoErrorNames = ["OK", "invalid index", "invalid ID", "invalid control type", "camera closed", "camera removed",
                      "invalid path", "invalid file format", "invalid size", "invalid image type", "start position out of bounds",
                      "timeout", "stop capture first", "buffer too small", "video mode active", "exposure in progress",
                      "general error (value out of range?)", "invalid mode"]
-        let i = Int(code)
-        throw CameraError("\(what): \(names.indices.contains(i) ? names[i] : "error \(i)")")
-    }
+
+func zname(_ code: Int32) -> String {
+    let i = Int(code)
+    return zwoErrorNames.indices.contains(i) ? zwoErrorNames[i] : "error \(i)"
+}
+
+func zcheck(_ code: Int32, _ what: String) throws {
+    if code != 0 { throw CameraError("\(what): \(zname(code))") }
 }
 
 public enum ZWOSDK {
+    // The lock guards only the tables below and the SDK's list walk; it is never held across an open, a serial read,
+    // a close or a sleep. A camera being opened or probed is marked in `claimed`, so no two threads touch it at once.
     private static let lock = NSLock()
-    private static var serials: [String: String] = [:]      // "index|name" -> serial, valid while the camera count holds
+    private static var serials: [String: String] = [:]      // "CameraID|name" -> serial
     private static var cachedCount = -1
     private static var opened: [Int: (name: String, serial: String)] = [:]   // cameras this process holds, by SDK ID
+    private static var claimed: Set<Int> = []
 
     /// Nil when ZWO's library loads. Otherwise a note for the user: the library is built for macOS 15 and the app
     /// runs on macOS 14, where it may not load. Cameras from the other drivers work either way.
@@ -74,8 +80,7 @@ public enum ZWOSDK {
 
     static func name(_ info: ASI_CAMERA_INFO) -> String { cString(info.Name) }
 
-    /// The serial number needs an open camera. The scan opens each camera once, briefly, and remembers the answer
-    /// until the number of cameras changes; a camera that a tab holds is not opened again.
+    /// The serial number needs an open camera.
     static func serial(ofOpen id: Int) -> String? {
         var sn = ASI_SN()
         guard ASIGetSerialNumber(Int32(id), &sn) == 0 else { return nil }
@@ -83,57 +88,115 @@ public enum ZWOSDK {
         return s.allSatisfy({ $0 == "0" }) ? nil : s
     }
 
-    public static func devices() -> [DeviceInfo] {
-        lock.lock(); defer { lock.unlock() }
-        let n = Int(ASIGetNumOfConnectedCameras())
+    private static func key(_ id: Int, _ name: String) -> String { "\(id)|\(name)" }
+
+    /// Drops cached serials whose camera is gone or renamed (a swap of one camera for another keeps no stale entry).
+    /// Call with the lock held.
+    private static func prune(_ present: Set<String>, count n: Int) {
         if n != cachedCount { serials.removeAll(); cachedCount = n }
-        var out: [DeviceInfo] = []
-        for i in 0..<n {
+        else { for k in serials.keys where !present.contains(k) { serials[k] = nil } }
+    }
+
+    /// The cameras the SDK lists, with their serials. A scan opens each camera whose serial is not yet known, once and
+    /// briefly, outside the lock. A camera whose serial cannot be read (busy, or being opened by a tab) is left out of
+    /// this scan and tried again in the next one, so a camera never appears under a temporary ID.
+    public static func devices() -> [DeviceInfo] {
+        struct Entry { var index: Int, id: Int, name: String, serial: String? }
+        var entries: [Entry] = []
+        lock.lock()
+        let n = Int(ASIGetNumOfConnectedCameras())
+        var present = Set<String>()
+        var infos: [(Int, ASI_CAMERA_INFO)] = []
+        for i in 0..<max(n, 0) {
             var info = ASI_CAMERA_INFO()
-            guard ASIGetCameraProperty(&info, Int32(i)) == 0 else { continue }
-            let nm = name(info), key = "\(i)|\(nm)"
-            var sn = ""
-            if let o = opened[Int(info.CameraID)], o.name == nm { sn = o.serial }
-            else if let s = serials[key] { sn = s }
-            else if ASIOpenCamera(info.CameraID) == 0 {
-                if let s = serial(ofOpen: Int(info.CameraID)) { sn = s; serials[key] = s }
-                ASICloseCamera(info.CameraID)
-            }
-            out.append(DeviceInfo(index: i, name: nm, serial: sn, driver: .zwo))
+            if ASIGetCameraProperty(&info, Int32(i)) == 0 { infos.append((i, info)); present.insert(key(Int(info.CameraID), name(info))) }
         }
-        return out
+        prune(present, count: n)
+        for (i, info) in infos {
+            let id = Int(info.CameraID), nm = name(info)
+            var sn: String?
+            if let o = opened[id], o.name == nm, !o.serial.isEmpty { sn = o.serial }
+            else { sn = serials[key(id, nm)] }
+            entries.append(Entry(index: i, id: id, name: nm, serial: sn))
+        }
+        lock.unlock()
+        for k in entries.indices where entries[k].serial == nil {
+            let id = entries[k].id
+            lock.lock()
+            let busy = claimed.contains(id) || opened[id] != nil
+            if !busy { claimed.insert(id) }
+            lock.unlock()
+            if busy { continue }
+            var sn: String?
+            if ASIOpenCamera(Int32(id)) == 0 { sn = serial(ofOpen: id); ASICloseCamera(Int32(id)) }
+            lock.lock()
+            claimed.remove(id)
+            if let s = sn { serials[key(id, entries[k].name)] = s }
+            lock.unlock()
+            entries[k].serial = sn
+        }
+        return entries.compactMap { e in
+            e.serial.map { DeviceInfo(index: e.index, name: e.name, serial: $0, driver: .zwo) }
+        }
     }
 
     static func open(_ d: DeviceInfo) throws -> (id: Int, info: ASI_CAMERA_INFO, serial: String) {
-        lock.lock(); defer { lock.unlock() }
+        // A camera that a scan is probing right now is skipped and tried again in a moment.
+        for attempt in 0..<40 {
+            var skipped = false
+            if let r = try openOnce(d, skipped: &skipped) { return r }
+            if !skipped || attempt == 39 { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        throw CameraError("could not open \(d.name): is another program using it?")
+    }
+
+    /// One pass over the SDK's list. Returns nil when no camera could be taken; `skipped` says a candidate was in use
+    /// by a scan, so a retry may succeed.
+    private static func openOnce(_ d: DeviceInfo, skipped: inout Bool) throws -> (id: Int, info: ASI_CAMERA_INFO, serial: String)? {
+        lock.lock()
         let n = Int(ASIGetNumOfConnectedCameras())
-        if n != cachedCount { serials.removeAll(); cachedCount = n }
+        var cands: [(Int, ASI_CAMERA_INFO)] = []
+        for i in 0..<max(n, 0) {
+            var info = ASI_CAMERA_INFO()
+            if ASIGetCameraProperty(&info, Int32(i)) == 0 { cands.append((i, info)) }
+        }
+        lock.unlock()
         guard n > 0 else { throw CameraError("no ZWO camera connected") }
         // The camera may have moved in the list since the scan: try its old slot first, then the others, and
         // keep the one whose serial number matches.
-        var order = Array(0..<n)
-        if order.contains(d.index) { order.removeAll { $0 == d.index }; order.insert(d.index, at: 0) }
+        if let k = cands.firstIndex(where: { $0.0 == d.index }) { cands.insert(cands.remove(at: k), at: 0) }
         var busy = false
-        for i in order {
-            var info = ASI_CAMERA_INFO()
-            guard ASIGetCameraProperty(&info, Int32(i)) == 0 else { continue }
-            let id = Int(info.CameraID)
-            if opened[id] != nil { continue }
-            guard ASIOpenCamera(info.CameraID) == 0 else { busy = true; continue }
+        for (i, info) in cands {
+            let id = Int(info.CameraID), nm = name(info)
+            lock.lock()
+            let taken = opened[id] != nil
+            let probing = claimed.contains(id)
+            if !taken && !probing { claimed.insert(id) }
+            lock.unlock()
+            if taken { continue }
+            if probing { skipped = true; continue }
+            func release() { lock.lock(); claimed.remove(id); lock.unlock() }
+            guard ASIOpenCamera(info.CameraID) == 0 else { busy = true; release(); continue }
             let sn = serial(ofOpen: id) ?? ""
-            if !d.serial.isEmpty, !sn.isEmpty, sn != d.serial { ASICloseCamera(info.CameraID); continue }
-            guard ASIInitCamera(info.CameraID) == 0 else { ASICloseCamera(info.CameraID); throw CameraError("could not initialize \(name(info))") }
-            opened[id] = (name(info), sn)
-            serials["\(i)|\(name(info))"] = sn
+            if !d.serial.isEmpty, !sn.isEmpty, sn != d.serial { ASICloseCamera(info.CameraID); release(); continue }
+            guard ASIInitCamera(info.CameraID) == 0 else { ASICloseCamera(info.CameraID); release(); throw CameraError("could not initialize \(nm)") }
+            lock.lock()
+            opened[id] = (nm, sn)
+            if !sn.isEmpty { serials[key(id, nm)] = sn }
+            claimed.remove(id)
+            lock.unlock()
+            _ = i
             return (id, info, sn)
         }
+        if skipped { return nil }
         throw CameraError(busy ? "could not open \(d.name): is another program using it?" : "\(d.name) is no longer connected")
     }
 
     static func close(_ id: Int) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock(); claimed.insert(id); lock.unlock()
         ASICloseCamera(Int32(id))
-        opened[id] = nil
+        lock.lock(); opened[id] = nil; claimed.remove(id); lock.unlock()
     }
 
     public static func shutdown() {}
@@ -162,8 +225,28 @@ public final class ZWOCamera: CameraBackend {
     private var expROI = (x: 0, y: 0, w: 0, h: 0, bin: 1)
     // The live stream.
     private var live = false, liveROI = (x: 0, y: 0, w: 0, h: 0, bin: 1), liveExposure = 0.0
-    private var liveBuffer: [UInt8] = []
     private var liveMarks: [Date] = []
+    // Live frames dropped by the SDK since the stream started, and consecutive failed reads (see nextFrame).
+    public private(set) var droppedFrames = 0
+    private var droppedBase = 0, readErrors = 0
+    // Live exposure change: frames that arrive before `liveSettleAt` may have started under the old exposure.
+    private var liveSettleAt = Date.distantPast
+    // Telemetry cache: the SDK answers each control with a USB transfer, so frames reuse a reading up to a second old.
+    private struct Telemetry { var at = Date.distantPast, temperature: Double?, coolerOn = false, gain: GainState?, egain: Double? }
+    private var telemetry = Telemetry()
+    // Warm-up ramp, advanced by calls to cooling() and warmUp().
+    private var warmTarget: Double?, warmStepAt = Date()
+    /// The integer setpoint the camera was last given, after clamping to its range; nil when the cooler is off.
+    public private(set) var appliedSetpoint: Double?
+    // Cancellation: set from any thread, cleared by the next begin or startLive.
+    private let cancelLock = NSLock()
+    private var canceled = false
+    private var isCanceled: Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return canceled }
+    private func setCanceled(_ v: Bool) { cancelLock.lock(); canceled = v; cancelLock.unlock() }
+
+    /// Thread-safe. Makes blocking waits in begin, poll, finish and nextFrame return promptly (throwing "canceled" or
+    /// returning nil or idle). The next begin or startLive clears it.
+    public func cancel() { setCanceled(true) }
 
     public init(device: DeviceInfo) throws {
         let o = try ZWOSDK.open(device)
@@ -245,32 +328,70 @@ public final class ZWOCamera: CameraBackend {
 
     public func cooling() throws -> CoolingInfo {
         guard open else { throw CameraError("camera not connected") }
-        guard let t = ctl(ASI_TEMPERATURE) else { throw CameraError("temperature: camera not answering") }
-        _ = t
+        guard ctl(ASI_TEMPERATURE) != nil else { throw CameraError("temperature: camera not answering") }
+        advanceWarmUp()
         var c = CoolingInfo()
         c.temperature = gettingTemperature()
         c.canSetpoint = zcaps.hasCooler
         if zcaps.hasCooler {
             c.on = (ctl(ASI_COOLER_ON) ?? 0) != 0
             c.power = ctl(ASI_COOLER_POWER_PERC).map { Double($0) / 100 }
+            c.warming = warmTarget != nil
         }
         if c.on, setpoint == nil, let s = ctl(ASI_TARGET_TEMP) { setpoint = Double(s) }
+        appliedSetpoint = c.on ? setpoint : nil
         return c
     }
 
+    /// Sets the target, clamped to the camera's range and rounded to a whole degree; `appliedSetpoint` holds the result.
     public func setCooling(_ celsius: Double) throws {
         guard zcaps.hasCooler else { throw CameraError("this camera has no cooler") }
+        warmTarget = nil
         let t = min(max(Int(celsius.rounded()), zcaps.targetMin), zcaps.targetMax)
         try setCtl(ASI_TARGET_TEMP, t, "target temperature")
         try setCtl(ASI_COOLER_ON, 1, "cooler")
-        setpoint = Double(t)
+        setpoint = Double(t); appliedSetpoint = setpoint
+        telemetry.at = .distantPast
     }
 
-    /// The SDK has no gentle ramp: this switches the cooler off.
+    /// Warms the sensor gradually: the target rises 5 C per minute, advanced by each call to cooling() (the app polls
+    /// every 2 s) or to warmUp(), and the cooler goes off once the target passes +5 C or the cooler is idle with the sensor
+    /// at or within 2 C below the target (the sensor has then reached ambient). Use forceCoolerOff() to stop at once.
     public func warmUp() throws {
         guard zcaps.hasCooler else { return }
+        if warmTarget == nil {
+            guard (ctl(ASI_COOLER_ON) ?? 0) != 0 else { return }
+            let start = ctl(ASI_TARGET_TEMP).map(Double.init) ?? setpoint ?? Double(zcaps.targetMin)
+            warmTarget = start; warmStepAt = Date()
+        }
+        advanceWarmUp()
+    }
+
+    /// Switches the cooler off at once: an abrupt thermal step, for emergencies and for closing.
+    public func forceCoolerOff() throws {
+        guard zcaps.hasCooler else { return }
+        warmTarget = nil
         try setCtl(ASI_COOLER_ON, 0, "cooler")
-        setpoint = nil
+        setpoint = nil; appliedSetpoint = nil
+        telemetry.at = .distantPast
+    }
+
+    private func advanceWarmUp() {
+        guard var t = warmTarget else { return }
+        let now = Date()
+        t += now.timeIntervalSince(warmStepAt) * 5.0 / 60.0
+        warmStepAt = now
+        let sensor = gettingTemperature()
+        let idle = (ctl(ASI_COOLER_POWER_PERC) ?? 100) <= 0
+        if t > 5 || (idle && sensor.map({ $0 >= t - 2 }) == true) {
+            _ = ASISetControlValue(id, ASI_COOLER_ON.c, 0, 0)
+            warmTarget = nil; setpoint = nil; appliedSetpoint = nil
+            telemetry.at = .distantPast
+            return
+        }
+        warmTarget = t
+        let k = min(max(Int(t.rounded()), zcaps.targetMin), zcaps.targetMax)
+        if Double(k) != setpoint { if ASISetControlValue(id, ASI_TARGET_TEMP.c, k, 0) == 0 { setpoint = Double(k); appliedSetpoint = setpoint } }
     }
 
     // MARK: - Gain and offset
@@ -292,6 +413,7 @@ public final class ZWOCamera: CameraBackend {
     }
 
     public func setGain(_ gain: Int, offset: Int) throws {
+        telemetry.at = .distantPast
         try setCtl(ASI_GAIN, min(max(gain, zcaps.gainMin), zcaps.gainMax), "gain")
         try setCtl(ASI_OFFSET, min(max(offset, zcaps.offsetMin), zcaps.offsetMax), "offset")
     }
@@ -356,11 +478,16 @@ public final class ZWOCamera: CameraBackend {
 
     public func begin(exposure: Double, kind: FrameKind, bin: Int, subframe: Subframe?) throws {
         guard open else { throw CameraError("camera not connected") }
+        setCanceled(false)
         stopLive()
         // A running exposure (an earlier abort not yet seen by the camera) must end first.
         var waited = 0
         var st = ASI_EXP_IDLE
-        while ASIGetExpStatus(id, &st) == 0, st == ASI_EXP_WORKING, waited < 100 { Thread.sleep(forTimeInterval: 0.05); waited += 1 }
+        while ASIGetExpStatus(id, &st) == 0, st == ASI_EXP_WORKING, waited < 100 {
+            if isCanceled { throw CameraError("canceled") }
+            Thread.sleep(forTimeInterval: 0.05); waited += 1
+        }
+        if isCanceled { throw CameraError("canceled") }
         expROI = try setROI(bin: bin, subframe: subframe)
         let us = min(max(Int((exposure * 1e6).rounded()), Int(zcaps.exposureMin * 1e6)), Int(zcaps.exposureMax * 1e6))
         try setCtl(ASI_EXPOSURE, us, "exposure")
@@ -372,6 +499,7 @@ public final class ZWOCamera: CameraBackend {
 
     public func poll() -> ExposureProgress {
         guard open else { return ExposureProgress(phase: .error) }
+        if isCanceled { return ExposureProgress(phase: .idle) }
         var st = ASI_EXP_IDLE
         guard ASIGetExpStatus(id, &st) == 0 else { return ExposureProgress(phase: .error) }
         let left = max(0, expLength - Date().timeIntervalSince(expStart))
@@ -387,11 +515,27 @@ public final class ZWOCamera: CameraBackend {
 
     public func finish() throws -> Frame {
         guard open else { throw CameraError("camera not connected") }
+        if isCanceled { throw CameraError("canceled") }
         let r = expROI
         var pixels = [UInt16](repeating: 0, count: r.w * r.h)
         let code = pixels.withUnsafeMutableBytes { ASIGetDataAfterExp(id, $0.baseAddress!.assumingMemoryBound(to: UInt8.self), $0.count) }
         try zcheck(code, "image data")
         return makeFrame(pixels, roi: r, start: expStart, exposure: expLength, kind: expKind)
+    }
+
+    /// Reads temperature, cooler state, gain, offset and electrons per count at most once a second; a change of gain,
+    /// offset or cooler clears the stamp so the next frame reads them again.
+    private func refreshTelemetry() {
+        let now = Date()
+        guard now.timeIntervalSince(telemetry.at) >= 1 else { return }
+        var t = Telemetry(at: now)
+        t.temperature = gettingTemperature()
+        t.coolerOn = (ctl(ASI_COOLER_ON) ?? 0) != 0
+        t.gain = try? gainState()
+        // The SDK recomputes this with the gain.
+        var p = ASI_CAMERA_INFO()
+        if ASIGetCameraPropertyByID(id, &p) == 0, p.ElecPerADU > 0 { t.egain = Double(p.ElecPerADU) }
+        telemetry = t
     }
 
     private func makeFrame(_ pixels: [UInt16], roi r: (x: Int, y: Int, w: Int, h: Int, bin: Int), start: Date, exposure: Double, kind: FrameKind) -> Frame {
@@ -402,14 +546,11 @@ public final class ZWOCamera: CameraBackend {
         f.camera = properties
         f.bitDepth = 16
         f.pixelFormat = "RAW16"
-        f.temperature = gettingTemperature()
-        f.setpoint = (ctl(ASI_COOLER_ON) ?? 0) != 0 ? setpoint : nil
-        f.gain = try? gainState()
-        if r.bin == 1 {
-            // The SDK recomputes this with the gain; read after the exposure it is the value for this frame.
-            var p = ASI_CAMERA_INFO()
-            if ASIGetCameraPropertyByID(id, &p) == 0, p.ElecPerADU > 0 { f.egain = Double(p.ElecPerADU) }
-        }
+        refreshTelemetry()
+        f.temperature = telemetry.temperature
+        f.setpoint = telemetry.coolerOn ? setpoint : nil
+        f.gain = telemetry.gain
+        if r.bin == 1, let e = telemetry.egain { f.egain = e }
         return f
     }
 
@@ -419,34 +560,75 @@ public final class ZWOCamera: CameraBackend {
 
     public func startLive(exposure: Double, bin: Int, subframe: Subframe?) throws {
         guard open else { throw CameraError("camera not connected") }
+        setCanceled(false)
         stopLive()
         _ = ASIStopExposure(id)
         liveROI = try setROI(bin: bin, subframe: subframe)
         _ = try setLiveExposure(exposure)
-        liveBuffer = [UInt8](repeating: 0, count: liveROI.w * liveROI.h * 2)
+        liveSettleAt = .distantPast
         liveMarks = []
+        readErrors = 0
+        var d: Int32 = 0
+        droppedBase = ASIGetDroppedFrames(id, &d) == 0 ? Int(d) : 0
+        droppedFrames = 0
         try zcheck(ASIStartVideoCapture(id), "start video")
         live = true
     }
 
+    /// Changes the exposure of the running stream. The camera free-runs, so a frame already exposing keeps the old
+    /// value: frames that arrive before (now + new exposure + one readout) are dropped by nextFrame, and every frame
+    /// after that carries the new exposure. One readout is estimated from the shortest recent frame interval, and at
+    /// most the time to move the frame at 60 MB/s.
     public func setLiveExposure(_ seconds: Double) throws -> Double {
         let us = min(max(Int((seconds * 1e6).rounded()), Int(zcaps.exposureMin * 1e6)), Int(zcaps.exposureMax * 1e6))
+        let old = liveExposure
         try setCtl(ASI_EXPOSURE, us, "exposure")
         liveExposure = Double(ctl(ASI_EXPOSURE) ?? us) * 1e-6
+        if live, liveExposure != old {
+            var readout = Double(liveROI.w * liveROI.h * 2) / 60e6
+            if liveMarks.count >= 2 {
+                let gaps = zip(liveMarks.dropFirst(), liveMarks).map { $0.timeIntervalSince($1) }
+                if let m = gaps.min(), m > 0 { readout = min(readout, m) }
+            }
+            liveSettleAt = Date().addingTimeInterval(liveExposure + readout)
+        }
         return liveExposure
     }
 
     public func nextFrame(timeout: Double) throws -> Frame? {
         guard live else { throw CameraError("the live stream is not running") }
-        let size = liveBuffer.count
-        let code = liveBuffer.withUnsafeMutableBufferPointer { ASIGetVideoData(id, $0.baseAddress!, size, Int32(max(1, timeout * 1000))) }
-        if code == ASI_ERROR_TIMEOUT.rawValue { return nil }
-        if code == ASI_ERROR_CAMERA_REMOVED.rawValue || code == ASI_ERROR_CAMERA_CLOSED.rawValue { throw CameraError("the camera stopped answering") }
-        guard code == 0 else { return nil }       // a dropped or partial frame
+        if isCanceled { Thread.sleep(forTimeInterval: 0.02); return nil }
+        let count = liveROI.w * liveROI.h, size = count * 2
+        // The wait is cut into slices so that cancel() is heard within a quarter second. One allocation receives the
+        // frame; the SDK writes straight into it.
+        var code = Int32(ASI_ERROR_TIMEOUT.rawValue)
+        let deadline = Date().addingTimeInterval(max(timeout, 0.001))
+        let pixels = [UInt16](unsafeUninitializedCapacity: count) { buf, n in
+            n = 0
+            let raw = UnsafeMutableRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self)
+            while true {
+                let ms = Int32(max(1, min(250, deadline.timeIntervalSinceNow * 1000)))
+                code = ASIGetVideoData(id, raw, size, ms)
+                if code != Int32(ASI_ERROR_TIMEOUT.rawValue) || isCanceled || Date() >= deadline { break }
+            }
+            if code == 0 { n = count }
+        }
+        if code == Int32(ASI_ERROR_TIMEOUT.rawValue) { return nil }
+        if code == Int32(ASI_ERROR_CAMERA_REMOVED.rawValue) || code == Int32(ASI_ERROR_CAMERA_CLOSED.rawValue) { throw CameraError("the camera stopped answering") }
+        if code != 0 {
+            // A dropped or partial frame. A run of failures is a fault, not a drop: report it instead of spinning.
+            readErrors += 1
+            var d: Int32 = 0
+            if ASIGetDroppedFrames(id, &d) == 0 { droppedFrames = max(0, Int(d) - droppedBase) }
+            if readErrors >= 20 { throw CameraError("live read failed: \(zname(code))") }
+            Thread.sleep(forTimeInterval: 0.01)
+            return nil
+        }
+        readErrors = 0
         let now = Date()
         liveMarks.append(now); if liveMarks.count > 30 { liveMarks.removeFirst() }
-        var pixels = [UInt16](repeating: 0, count: size / 2)
-        pixels.withUnsafeMutableBytes { _ = memcpy($0.baseAddress!, liveBuffer, size) }
+        // Frames that began under the old exposure after a change are not shown with the new label.
+        if now < liveSettleAt { return nil }
         return makeFrame(pixels, roi: liveROI, start: now.addingTimeInterval(-liveExposure), exposure: liveExposure, kind: .light)
     }
 
