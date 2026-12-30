@@ -210,6 +210,7 @@ public final class AravisCamera: CameraBackend {
     /// Asks the camera to attach its exposure time and gain to every frame, so a frame taken with old settings can
     /// be recognized and dropped.
     private func setupChunks() {
+        chunkUntrusted = false                              // judged afresh for each acquisition
         guard let c = cam, isFeature("ChunkModeActive"), isFeature("ChunkSelector"), isFeature("ChunkEnable") else { return }
         guard gtry({ arv_camera_set_boolean(c, "ChunkModeActive", 1, $0) }) != nil else { return }
         func enable(_ name: String) -> Bool {
@@ -286,7 +287,9 @@ public final class AravisCamera: CameraBackend {
         guard let floor = frameFloor else { return true }
         let id = arv_buffer_get_frame_id(b)
         if id == 0 { return true }
-        return id > floor || floor - id > 1 << 31
+        // A counter narrower than 64 bits wraps, and a restarted camera counts from 1 again: an id far below the
+        // floor, or a small id under a large floor, is a new frame.
+        return id > floor || floor - id > 1 << 15 || (id < 1000 && floor >= 1000)
     }
 
     private func isFeature(_ name: String) -> Bool {

@@ -98,8 +98,8 @@ public enum ZWOSDK {
     }
 
     /// The cameras the SDK lists, with their serials. A scan opens each camera whose serial is not yet known, once and
-    /// briefly, outside the lock. A camera whose serial cannot be read (busy, or being opened by a tab) is left out of
-    /// this scan and tried again in the next one, so a camera never appears under a temporary ID.
+    /// briefly, outside the lock. A camera that cannot be opened for its serial (busy, or being opened by a tab) is left
+    /// out of this scan and tried again in the next one, so a camera with a serial never appears under a temporary ID.
     public static func devices() -> [DeviceInfo] {
         struct Entry { var index: Int, id: Int, name: String, serial: String? }
         var entries: [Entry] = []
@@ -115,7 +115,7 @@ public enum ZWOSDK {
         for (i, info) in infos {
             let id = Int(info.CameraID), nm = name(info)
             var sn: String?
-            if let o = opened[id], o.name == nm, !o.serial.isEmpty { sn = o.serial }
+            if let o = opened[id], o.name == nm { sn = o.serial }      // "" for a model with no serial
             else { sn = serials[key(id, nm)] }
             entries.append(Entry(index: i, id: id, name: nm, serial: sn))
         }
@@ -128,7 +128,9 @@ public enum ZWOSDK {
             lock.unlock()
             if busy { continue }
             var sn: String?
-            if ASIOpenCamera(Int32(id)) == 0 { sn = serial(ofOpen: id); ASICloseCamera(Int32(id)) }
+            // A camera that opens but has no serial (models without one in flash) is listed with an empty serial;
+            // only a camera that cannot be opened now (busy) waits for the next scan.
+            if ASIOpenCamera(Int32(id)) == 0 { sn = serial(ofOpen: id) ?? ""; ASICloseCamera(Int32(id)) }
             lock.lock()
             claimed.remove(id)
             if let s = sn { serials[key(id, entries[k].name)] = s }
@@ -590,7 +592,8 @@ public final class ZWOCamera: CameraBackend {
                 let gaps = zip(liveMarks.dropFirst(), liveMarks).map { $0.timeIntervalSince($1) }
                 if let m = gaps.min(), m > 0 { readout = min(readout, m) }
             }
-            liveSettleAt = Date().addingTimeInterval(liveExposure + readout)
+            // A frame begun under the old exposure can arrive up to that exposure plus a readout from now.
+            liveSettleAt = Date().addingTimeInterval(max(old, liveExposure) + readout)
         }
         return liveExposure
     }

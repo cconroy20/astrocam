@@ -321,7 +321,7 @@ final class CameraModel: ObservableObject {
     private var autosaveBroken = false                    // a write failed; autosave stays off until switched on again
     private static let maxAutosaves = 2
     private var adoptHooks: [Int: (Stats) -> Void] = [:]  // run when the frame with this serial reaches the screen
-    private var autosaveWaiting = false                   // a new frame waits for its background removal before saving
+    private var pngWaiting: [Int: Frame] = [:]            // autosaved frames whose PNG waits for the frame to reach the screen
     /// True while the background of a frame is being measured.
     @Published private(set) var processingBackground = false
     private var exposureSettings: (kind: FrameKind, exposure: Double, bin: Int, sub: Subframe?)?
@@ -1048,8 +1048,17 @@ final class CameraModel: ObservableObject {
         updateBoxStats()
         remeasureStar(resetHistory: false, replaceLast: sameRaw && !sizeChanged)
         if sizeChanged { fitRequest += 1 }
-        if autosaveWaiting, !sameRaw { autosaveWaiting = false; save(rawFrame, only: .png, auto: true) }
-        for k in adoptHooks.keys where k <= serial { adoptHooks.removeValue(forKey: k)?(s) }
+        // A frame that was replaced before it reached the screen gets its PNG from the raw data; the shown one
+        // gets the frame as displayed.
+        for k in pngWaiting.keys.sorted() where k <= serial {
+            guard let g = pngWaiting.removeValue(forKey: k) else { continue }
+            if k == serial { if !sameRaw { save(g, only: .png, auto: true) } } else { save(g, only: .png, auto: true) }
+        }
+        // A log hook runs with its own frame's statistics; the hook of a frame replaced before it was shown is dropped.
+        for k in adoptHooks.keys where k <= serial {
+            let hook = adoptHooks.removeValue(forKey: k)
+            if k == serial { hook?(s) }
+        }
     }
 
     /// Back to the plain view: Astro levels that adapt to each frame, linear stretch, gray, no smoothing.
@@ -1230,7 +1239,11 @@ final class CameraModel: ObservableObject {
     private func autosaveFrame(_ f: Frame) {
         guard autosave, !autosaveBroken else { return }
         if saveFormat.writesFITS { save(f, only: .fits, auto: true) }
-        if saveFormat.writesPNG { autosaveWaiting = true }
+        if saveFormat.writesPNG {
+            pngWaiting[rawSerial] = f
+            // Never hold more than a few large frames waiting: the oldest is counted as skipped.
+            while pngWaiting.count > 3, let k = pngWaiting.keys.min() { pngWaiting[k] = nil; autosaveSkipped += 1 }
+        }
     }
 
     func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false) {
