@@ -253,13 +253,13 @@ struct ExposurePanel: View {
                     }
                 }.buttonStyle(ChipStyle()).help("Center the region on the sensor")
             }
-            if model.wideExposure, model.maxBin > 1 {
+            if model.maxBin > 1 {
                 HStack(spacing: 6) {
                     Text("Binning").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                    Segmented(selection: $model.bin, options: (1...model.maxBin).map { ($0, "\($0)×") })
+                    Segmented(selection: $model.bin, options: model.binOptions.map { ($0, "\($0)×") })
                         .disabled(model.running)
                 }
-                .help(model.help("Combine pixels in the camera: 2× is 2 by 2 pixels. The subframe stays in sensor pixels.", changing: "binning"))
+                .help(model.help("Combine pixels: 2× is 2 by 2 pixels. The camera bins when it can. Otherwise the app averages each block as the frame arrives. The subframe stays in sensor pixels.", changing: "binning"))
             }
             HStack(spacing: 6) {
                 Text("Frames").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)

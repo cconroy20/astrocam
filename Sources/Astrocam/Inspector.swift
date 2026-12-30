@@ -140,7 +140,7 @@ struct Histogram: View {
                     .offset(x: xOf(v) - 4.5)
                 }
                 HStack {
-                    Text(String(format: "plot %.0f", lo2)); Spacer(); Text(String(format: "%.0f plot", hi2))
+                    Text(String(format: "%.0f", lo2)); Spacer(); Text(String(format: "%.0f", hi2))
                 }
                 .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
                 .offset(y: h + 1)

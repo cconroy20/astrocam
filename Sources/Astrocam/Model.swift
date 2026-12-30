@@ -129,8 +129,12 @@ final class CameraModel: ObservableObject {
         if let z = caps?.zwo { return Double(z.targetMin)...Double(z.targetMax) }
         return -50...30
     }
-    var hardwareBinning: Bool { props?.driver == .aravis || props?.driver == .zwo }
-    var maxBin: Int { chamCaps?.maxBin ?? caps?.zwo?.maxBin ?? 1 }
+    var maxBin: Int { chamCaps?.maxBin ?? caps?.zwo?.maxBin ?? props?.maxBin ?? 1 }
+    /// The binnings offered: the ZWO's own list, else 1× to 4×, then 6× and 8× where the camera goes that far.
+    var binOptions: [Int] {
+        if let z = caps?.zwo, !z.bins.isEmpty { return Array(Set(z.bins)).sorted() }
+        return [1, 2, 3, 4, 6, 8].filter { $0 <= maxBin }
+    }
     /// Cameras whose exposure time is a field in µs, ms or s with a log slider.
     var wideExposure: Bool { chamCaps != nil || caps?.zwo != nil }
     @Published var exposure: Double {
@@ -868,7 +872,7 @@ final class CameraModel: ObservableObject {
     private func beginLive() {
         let secs = effectiveExposure
         let sub = useSubframe ? clampedSubframe() : nil
-        let b = hardwareBinning ? bin : 1
+        let b = min(max(bin, 1), maxBin)
         exposureSettings = (kind: frameType, exposure: secs, bin: b, sub: sub)
         let id = runID
         progress = ExposureProgress(phase: .exposing, remaining: secs)
@@ -973,7 +977,7 @@ final class CameraModel: ObservableObject {
         guard running, !stopRequested else { return }
         let secs = effectiveExposure
         let sub = useSubframe ? clampedSubframe() : nil
-        let settings = (kind: frameType, exposure: secs, bin: hardwareBinning ? bin : 1, sub: sub)   // Apx cameras bin only in software
+        let settings = (kind: frameType, exposure: secs, bin: min(max(bin, 1), maxBin), sub: sub)
         exposureSettings = settings
         finishing = false
         pollErrors = 0

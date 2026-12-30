@@ -38,6 +38,7 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 
 - A frame of a real scene, with the lens capped and then lit, has sensible counts.
 - After a replug the tab connects to the same serial. With two Atik cameras, each tab keeps its own camera.
+- Binning at 2×, 3× and 4×, full frame and with a subframe. Each frame is 1/k of the size in each axis, has the expected origin and keeps the unbinned mean. Note the maximum that ArtemisGetMaxBin reports for the Apx26. When the SDK refuses a binning, the app averages the frame itself.
 
 ## Settings and status (2026-12-30 changes)
 

@@ -55,7 +55,31 @@ public struct CameraProperties: Sendable {
     public var linkSpeed = ""
     /// True when the camera has a mechanical shutter, so a dark or bias needs no cap on the lens.
     public var hasShutter = false
+    /// The largest binning offered for an Atik or the simulator. Binning the SDK refuses is done in the app.
+    public var maxBin = 1
     public var superSpeed: Bool { linkSpeed.isEmpty || linkSpeed.lowercased().contains("super") }
+}
+
+/// Averages each k × k block of a frame into one pixel. A partial block at the right or bottom edge is dropped.
+public func averageBin(_ p: [UInt16], width w: Int, height h: Int, k: Int) -> (pixels: [UInt16], width: Int, height: Int) {
+    guard k > 1, w >= k, h >= k else { return (p, w, h) }
+    let ow = w / k, oh = h / k, n = UInt32(k * k)
+    var out = [UInt16](repeating: 0, count: ow * oh)
+    p.withUnsafeBufferPointer { src in
+        out.withUnsafeMutableBufferPointer { dst in
+            DispatchQueue.concurrentPerform(iterations: oh) { oy in
+                for ox in 0..<ow {
+                    var s: UInt32 = 0
+                    for dy in 0..<k {
+                        let row = (oy * k + dy) * w + ox * k
+                        for dx in 0..<k { s += UInt32(src[row + dx]) }
+                    }
+                    dst[oy * ow + ox] = UInt16((s + n / 2) / n)
+                }
+            }
+        }
+    }
+    return (out, ow, oh)
 }
 
 public struct CoolingInfo: Sendable {
@@ -346,6 +370,7 @@ public final class AtikSDKCamera: CameraBackend {
     var cameraFlags = 0, ccdFlags = 0
     var hotPixelRemoval = false, preview = false      // the SDK has no getter for these; the app sets both at connect
     private var expStart = Date(), expKind = FrameKind.light, expLength = 0.0
+    private var sdkMaxBin = 1, expBin = 1, softBin = 1
     private let canceled = CancelFlag()
 
     public func cancel() { canceled.set() }
@@ -387,6 +412,9 @@ public final class AtikSDKCamera: CameraBackend {
         }
         cameraFlags = Int(p.cameraflags); ccdFlags = Int(p.ccdflags)
         properties.hasShutter = cameraFlags & 16 != 0
+        var mx: Int32 = 0, my: Int32 = 0
+        if ArtemisGetMaxBin(h, &mx, &my) == 0 { sdkMaxBin = max(1, Int(min(mx, my))) }
+        properties.maxBin = min(max(sdkMaxBin, 4), 8)
         _ = ArtemisSetPreview(h, false)
         _ = ArtemisHotPixelAutoRemoval(h, false)
     }
@@ -483,7 +511,13 @@ public final class AtikSDKCamera: CameraBackend {
         }
         if canceled.isSet { throw CameraError("canceled") }
         if ArtemisCameraState(h) != 0 { throw CameraError("the camera is still busy with the last exposure after 15 s. Stop, wait a moment and try again, or unplug and replug it") }
-        try check(ArtemisBin(h, Int32(bin), Int32(bin)), "binning")
+        // Binning the SDK refuses, or reports beyond its maximum, is done in the app when the frame arrives.
+        let b = max(1, bin)
+        expBin = b
+        if b > 1, b <= sdkMaxBin, ArtemisBin(h, Int32(b), Int32(b)) == 0 { softBin = 1 } else {
+            try check(ArtemisBin(h, 1, 1), "binning")
+            softBin = b
+        }
         let s = subframe ?? Subframe(x: 0, y: 0, width: properties.width, height: properties.height)
         try check(ArtemisSubframe(h, Int32(s.x), Int32(s.y), Int32(s.width), Int32(s.height)), "subframe")
         // A camera without a shutter (the Apx series) refuses dark mode with "invalid function" (5).
@@ -518,8 +552,15 @@ public final class AtikSDKCamera: CameraBackend {
         try check(ArtemisGetImageData(h, &x, &y, &w, &ht, &bx, &by), "image data")
         guard let ptr = ArtemisImageBuffer(h), w > 0, ht > 0 else { throw CameraError("empty image buffer") }
         let n = Int(w) * Int(ht)
-        let pixels = Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt16.self), count: n))
-        var f = Frame(pixels: pixels, width: Int(w), height: Int(ht), x: Int(x), y: Int(y), binX: Int(bx), binY: Int(by))
+        var pixels = Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt16.self), count: n))
+        var (fw, fh, fbx, fby) = (Int(w), Int(ht), Int(bx), Int(by))
+        // An SDK that accepted a binning but sent the frame unbinned is binned here as well.
+        let k = softBin > 1 ? softBin : (expBin > 1 && fbx <= 1 && fby <= 1 ? expBin : 1)
+        if k > 1 {
+            let r = averageBin(pixels, width: fw, height: fh, k: k)
+            (pixels, fw, fh, fbx, fby) = (r.pixels, r.width, r.height, k, k)
+        }
+        var f = Frame(pixels: pixels, width: fw, height: fh, x: Int(x), y: Int(y), binX: fbx, binY: fby)
         f.exposure = Double(ArtemisLastExposureDuration(h))
         if f.exposure <= 0 { f.exposure = expLength }
         f.start = expStart

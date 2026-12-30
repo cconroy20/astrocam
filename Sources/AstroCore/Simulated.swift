@@ -67,6 +67,8 @@ public final class SimulatedCamera: CameraBackend {
     public private(set) var properties = CameraProperties(model: "Simulated Apx26", manufacturer: "Atik", serial: "SIM",
                                                           width: 6248, height: 4176, pixelX: 3.76, pixelY: 3.76,
                                                           sdkVersion: AtikSDK.version, driver: .sim)
+    // The app bins the simulated frames, as it does for an Atik whose SDK refuses a binning.
+    private static let simMaxBin = 4
     private struct Star { var x: Double, y: Double, flux: Double }
     private enum GalaxyKind { case elliptical, spiral, barred, flocculent, disk }
     /// A galaxy: an exponential disk with a de Vaucouleurs bulge, or a pure de Vaucouleurs elliptical. Spirals
@@ -110,6 +112,7 @@ public final class SimulatedCamera: CameraBackend {
 
     public init() {
         Self.openLock.lock(); Self.opened += 1; Self.openLock.unlock()
+        properties.maxBin = Self.simMaxBin
         var r = FastRandom(s: 12345)
         let w = Double(properties.width), h = Double(properties.height)
         for _ in 0..<1200 {
@@ -536,7 +539,10 @@ public final class SimulatedCamera: CameraBackend {
                 }
             }
         }
-        var f = Frame(pixels: out, width: g.w, height: g.h, x: s.x, y: s.y, binX: 1, binY: 1)
+        let k = Swift.min(Swift.max(bin, 1), Self.simMaxBin)
+        let r = averageBin(out, width: g.w, height: g.h, k: k)
+        let kb = r.width == g.w ? 1 : k
+        var f = Frame(pixels: r.pixels, width: r.width, height: r.height, x: s.x, y: s.y, binX: kb, binY: kb)
         f.exposure = length
         f.kind = kind
         f.camera = properties

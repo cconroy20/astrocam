@@ -209,6 +209,14 @@ do {
         let cam = SimulatedCamera()
         let f = try run(cam, seconds: 0.2)
         describe(f)
+        // Binning in the app: a 2× and a 3× frame of a subframe, with the size, origin and mean they should have.
+        for k in [2, 3] {
+            let sub = Subframe(x: 100, y: 200, width: 1000, height: 601)
+            let b = try run(cam, seconds: 0.2, bin: k, subframe: sub)
+            let ok = b.width == 1000 / k && b.height == 601 / k && b.binX == k && b.x == 100 && b.y == 200
+            let mean = b.pixels.reduce(0.0) { $0 + Double($1) } / Double(b.pixels.count)
+            print(String(format: "bin %d×: %dx%d at (%d, %d), mean %.1f  %@", k, b.width, b.height, b.x, b.y, mean, ok ? "ok" : "WRONG"))
+        }
         let url = URL(fileURLWithPath: args.count > 1 ? args[1] : NSTemporaryDirectory() + "astrocheck_sim.fits")
         try FITS.write(f, to: url)
         let back = try FITS.read(url)
