@@ -285,7 +285,12 @@ final class CameraModel: ObservableObject {
     // Saving
     @Published var autosave: Bool { didSet { defaults.set(autosave, forKey: "autosave"); if autosave { autosaveBroken = false } } }
     @Published var saveFormat: SaveFormat { didSet { defaults.set(saveFormat.rawValue, forKey: "saveFormat") } }
-    @Published var saveFolder: URL { didSet { defaults.set(saveFolder.path, forKey: "saveFolder") } }
+    @Published var saveFolder: URL { didSet { defaults.set(saveFolder.path, forKey: "saveFolder"); refreshDiskFree() } }
+    /// Autosave stops after writing this much in one run (Expose or Loop), so a loop left running cannot fill the disk.
+    @Published var autosaveLimitGB: Int { didSet { defaults.set(autosaveLimitGB, forKey: "autosaveLimitGB") } }
+    static let autosaveLimits = [5, 20, 100, 500]
+    @Published private(set) var autosaveBytes: Int64 = 0  // written by autosave in this run
+    @Published private(set) var diskFree: Int64?          // bytes free on the volume of the save folder
     @Published var nightFolders: Bool { didSet { defaults.set(nightFolders, forKey: "nightFolders") } }
     @Published var prefix: String { didSet { defaults.set(prefix, forKey: "prefix") } }
     @Published var object: String { didSet { defaults.set(object, forKey: "object") } }
@@ -320,6 +325,38 @@ final class CameraModel: ObservableObject {
     private var autosaveSkipped = 0                       // frames skipped this run because the disk fell behind
     private var autosaveBroken = false                    // a write failed; autosave stays off until switched on again
     private static let maxAutosaves = 2
+    private var autosavePending: Int64 = 0                // estimated bytes of autosaves queued or writing
+
+    /// Every save, by hand or automatic, leaves at least this much free on the disk: 10 GB or 5% of the volume,
+    /// whichever is larger.
+    nonisolated static func reserve(capacity: Int64) -> Int64 { max(10_000_000_000, capacity / 20) }
+
+    /// Free and total bytes on the volume that holds `url` (or its nearest existing parent).
+    nonisolated static func volumeSpace(_ url: URL) -> (free: Int64, total: Int64)? {
+        var u = url
+        while !FileManager.default.fileExists(atPath: u.path), u.pathComponents.count > 1 { u.deleteLastPathComponent() }
+        guard let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]),
+              let free = v.volumeAvailableCapacityForImportantUsage, let total = v.volumeTotalCapacity else { return nil }
+        return (free, Int64(total))
+    }
+
+    func refreshDiskFree() {
+        let url = saveFolder
+        imageQueue.async { let f = Self.volumeSpace(url)?.free; Task { @MainActor in self.diskFree = f } }
+    }
+
+    /// The bytes a save of `f` will write, a little on the high side: 16-bit FITS, and an 8-bit RGB PNG before compression.
+    private func estimatedBytes(_ f: Frame, _ format: SaveFormat) -> Int64 {
+        let n = Int64(f.width) * Int64(f.height)
+        return (format.writesFITS ? 2 * n + 17_280 : 0) + (format.writesPNG ? 3 * n : 0)
+    }
+
+    private func stopAutosave(_ message: String) {
+        guard !autosaveBroken else { return }
+        autosave = false
+        autosaveBroken = true
+        note(message, error: true)
+    }
     private var adoptHooks: [Int: (Stats) -> Void] = [:]  // run when the frame with this serial reaches the screen
     private var pngWaiting: [Int: Frame] = [:]            // autosaved frames whose PNG waits for the frame to reach the screen
     /// True while the background of a frame is being measured.
@@ -362,6 +399,8 @@ final class CameraModel: ObservableObject {
         object = d.string(forKey: "object") ?? ""
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Astrocam")
         saveFolder = d.string(forKey: "saveFolder").map { URL(fileURLWithPath: $0) } ?? docs
+        autosaveLimitGB = d.object(forKey: "autosaveLimitGB") as? Int ?? 20
+        refreshDiskFree()
     }
 
     // MARK: - Log
@@ -735,6 +774,9 @@ final class CameraModel: ObservableObject {
         stopRequested = false
         runID += 1
         autosaveSkipped = 0
+        autosaveBytes = 0
+        autosavePending = 0
+        refreshDiskFree()
         sequenceDone = 0
         sequenceTotal = loop ? 0 : max(1, count)
         liveActive = loop && (cameraStreams)
@@ -1236,6 +1278,10 @@ final class CameraModel: ObservableObject {
     /// levels set for that frame.
     /// Saves a new frame when autosave is on. A PNG shows the frame as displayed, so it waits for the frame to
     /// reach the screen (and its background removal).
+    nonisolated static func gb(_ bytes: Int64) -> String {
+        bytes >= 10_000_000_000 ? String(format: "%.0f GB", Double(bytes) / 1e9) : String(format: "%.1f GB", Double(bytes) / 1e9)
+    }
+
     private func autosaveFrame(_ f: Frame) {
         guard autosave, !autosaveBroken else { return }
         if saveFormat.writesFITS { save(f, only: .fits, auto: true) }
@@ -1251,7 +1297,14 @@ final class CameraModel: ObservableObject {
         if auto {
             guard !autosaveBroken else { return }
             if autosaveInFlight >= Self.maxAutosaves { autosaveSkipped += 1; return }
+            let est = estimatedBytes(f, only ?? saveFormat)
+            let limit = Int64(autosaveLimitGB) * 1_000_000_000
+            if autosaveBytes + autosavePending + est > limit {
+                stopAutosave("Autosave stopped: this run has written \(Self.gb(autosaveBytes + autosavePending)) of its \(autosaveLimitGB) GB limit. Raise the limit in Save file or switch Autosave on again for a new run.")
+                return
+            }
             autosaveInFlight += 1
+            autosavePending += est
         }
         // The PNG shows the frame as displayed, background removal included.
         let shown = rawFrame?.start == f.start && shownRawSerial == rawSerial ? (frame ?? f) : f
@@ -1269,10 +1322,29 @@ final class CameraModel: ObservableObject {
         let map = colorMap
         let filter = smoothFilter, size = smoothSize
         let b = black, w = white, st = stretch, inv = invert, hist = stretch == .histeq ? stats?.histogram : nil
+        let est = estimatedBytes(f, targets.count == 2 ? .both : (wantsPNG ? .png : .fits))
         imageQueue.async {
+            // Never fill the disk: refuse a save that would leave less than the reserve free.
+            if let space = Self.volumeSpace(targets.first ?? base) {
+                let keep = Self.reserve(capacity: space.total)
+                if space.free - est < keep {
+                    let msg = "only \(Self.gb(space.free)) free on the disk, and Astrocam keeps at least \(Self.gb(keep)) free."
+                    Task { @MainActor in
+                        self.diskFree = space.free
+                        if auto {
+                            self.autosaveInFlight -= 1; self.autosavePending -= est
+                            self.stopAutosave("Autosave stopped: \(msg) Free some space or choose another folder, then switch Autosave on again.")
+                        } else {
+                            self.note("Not saved: \(msg)", error: true)
+                        }
+                    }
+                    return
+                }
+            }
             let image = wantsPNG ? Render.image(Smooth.apply(shown, filter: filter, size: size), width: f.width, height: f.height,
                                                 black: b, white: w, stretch: st, invert: inv, histogram: hist, map: map) : nil
             var failed = false
+            var written: Int64 = 0
             for target in targets where !failed {
                 do {
                     if target.pathExtension.lowercased() == "png" {
@@ -1280,23 +1352,24 @@ final class CameraModel: ObservableObject {
                     } else {
                         try FITS.write(f, to: target, meta: meta)
                     }
+                    written += (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? Int64) ?? 0
                     Task { @MainActor in self.lastSaved = target; self.note("Saved \(target.lastPathComponent).") }
                 } catch {
                     failed = true
                     Task { @MainActor in
                         if auto {
-                            if !self.autosaveBroken {
-                                self.autosave = false
-                                self.autosaveBroken = true
-                                self.note("Autosave stopped: \(error.localizedDescription) Check the save folder and the free disk space, then switch Autosave on again.", error: true)
-                            }
+                            self.stopAutosave("Autosave stopped: \(error.localizedDescription) Check the save folder and the free disk space, then switch Autosave on again.")
                         } else {
                             self.note("Save failed: \(error.localizedDescription)", error: true)
                         }
                     }
                 }
             }
-            if auto { Task { @MainActor in self.autosaveInFlight -= 1 } }
+            let free = Self.volumeSpace(targets.first ?? base)?.free
+            Task { @MainActor in
+                if auto { self.autosaveInFlight -= 1; self.autosavePending -= est; self.autosaveBytes += written }
+                if let free { self.diskFree = free }
+            }
         }
     }
 

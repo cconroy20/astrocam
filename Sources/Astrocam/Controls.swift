@@ -313,6 +313,10 @@ struct SensorPanel: View {
 
 struct SavingPanel: View {
     @ObservedObject var model: CameraModel
+    private var saveStatus: String {
+        let free = model.diskFree.map { CameraModel.gb($0) + " free" } ?? "free space unknown"
+        return model.autosave || model.autosaveBytes > 0 ? "This run \(CameraModel.gb(model.autosaveBytes)) · \(free)" : free
+    }
     var body: some View {
         Panel("Save file", collapsed: true) {
             HStack(spacing: 6) {
@@ -322,6 +326,13 @@ struct SavingPanel: View {
             .font(.system(size: 13.5))
             .help("FITS holds the data. PNG is the frame as displayed: stretch, levels, color map and Invert, at full resolution. Both writes the two files under one name.")
             Toggle("Save each frame", isOn: $model.autosave).font(.system(size: 13.5)).help("Write each new frame in the chosen format as soon as it is read out")
+            HStack(spacing: 6) {
+                Text("Limit").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+                Segmented(selection: $model.autosaveLimitGB, options: CameraModel.autosaveLimits.map { ($0, "\($0) GB") })
+            }
+            .font(.system(size: 13.5))
+            .help("Autosave stops after writing this much in one run. Any save also stops short of leaving less than 10 GB, or 5% of the disk, free.")
+            Text(saveStatus).font(.system(size: 12).monospacedDigit()).foregroundStyle(.secondary)
             HStack(spacing: 6) {
                 Image(systemName: "folder").foregroundStyle(.secondary)
                 Text(model.saveFolder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
