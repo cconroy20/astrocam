@@ -414,8 +414,10 @@ public final class AtikSDKCamera: CameraBackend {
     }
 
     public func setCooling(_ celsius: Double) throws {
-        try check(ArtemisSetCooling(try h(), Int32((celsius * 100).rounded())), "set cooling")
-        setpoint = celsius
+        // The SDK reports no temperature limits (the levels in ArtemisCoolingInfo are power), so keep to a sane range.
+        let t = min(max(celsius, -50), 30)
+        try check(ArtemisSetCooling(try h(), Int32((t * 100).rounded())), "set cooling")
+        setpoint = t
     }
 
     public func warmUp() throws {

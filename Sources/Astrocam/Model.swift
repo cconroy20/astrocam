@@ -123,6 +123,11 @@ final class CameraModel: ObservableObject {
     var minExposure: Double { chamCaps.map { max($0.exposureMin, 1e-5) } ?? caps?.zwo.map { $0.exposureMin } ?? 0.001 }
     var maxExposure: Double { chamCaps?.exposureMax ?? caps?.zwo?.exposureMax ?? 3600 }
     /// Cameras that bin in the sensor or the SDK (Chameleon, ZWO); the Atik cameras bin only in software.
+    /// The target temperatures the cooler takes: the ZWO SDK's range for the camera, else a sane range for an Atik.
+    var setpointRange: ClosedRange<Double> {
+        if let z = caps?.zwo { return Double(z.targetMin)...Double(z.targetMax) }
+        return -50...30
+    }
     var hardwareBinning: Bool { props?.driver == .aravis || props?.driver == .zwo }
     var maxBin: Int { chamCaps?.maxBin ?? caps?.zwo?.maxBin ?? 1 }
     /// Cameras whose exposure time is a field in µs, ms or s with a log slider.
@@ -475,6 +480,17 @@ final class CameraModel: ObservableObject {
                 if caps.zwo != nil, let d = self.defaults.object(forKey: "zwo.gain") as? Int, let o = self.defaults.object(forKey: "zwo.offset") as? Int {
                     try? cam.setGain(d, offset: o)       // a ZWO camera forgets its gain when it loses power
                 }
+                if let k = caps.zwo {
+                    // The other ZWO settings come back as they were left, each only where the camera has it.
+                    let d = self.defaults
+                    var saved: [AdvancedSetting] = []
+                    if k.hasBandwidth, let v = d.object(forKey: "zwo.bandwidth") as? Int { saved.append(.zwoBandwidth(min(max(v, k.bandwidthMin ?? v), k.bandwidthMax ?? v))) }
+                    if k.hasHighSpeed, let v = d.object(forKey: "zwo.highSpeed") as? Bool { saved.append(.zwoHighSpeed(v)) }
+                    if k.hasHardwareBin, let v = d.object(forKey: "zwo.hardwareBin") as? Bool { saved.append(.zwoHardwareBin(v)) }
+                    if k.hasFlip, let v = d.object(forKey: "zwo.flip") as? Int, (0...3).contains(v) { saved.append(.zwoFlip(v)) }
+                    if k.hasAntiDew, let v = d.object(forKey: "zwo.antiDew") as? Bool { saved.append(.zwoAntiDew(v)) }
+                    for s in saved { try? cam.set(s) }
+                }
                 let g2 = caps.zwo != nil ? try? cam.gainState() : g
                 let temp = cam.deviceTemperature()
                 let p = cam.properties
@@ -488,7 +504,7 @@ final class CameraModel: ObservableObject {
                     if s == .fast { self.setSpeed(.powerSave) }   // Fast would leave exposures waiting forever
                     self.cooling = c
                     self.caps = caps
-                    self.advanced = adv
+                    self.advanced = caps.zwo != nil ? cam.advanced() : adv
                     self.chamCaps = caps.chameleon
                     if let applied { self.cham = applied }
                     self.deviceTemp = temp
@@ -662,13 +678,13 @@ final class CameraModel: ObservableObject {
     }
 
     func startCooling() {
-        let sp = setpoint
+        let sp = min(max(setpoint, setpointRange.lowerBound), setpointRange.upperBound)
         // A camera clamps and rounds the target; the field and the note show what it holds.
         cameraQueue.async {
             guard let cam = self.camera else { return }
             do {
                 try cam.setCooling(sp)
-                let applied = (cam as? ZWOCamera)?.appliedSetpoint ?? sp
+                let applied = (cam as? ZWOCamera)?.appliedSetpoint ?? (try? cam.cooling().setpoint) ?? sp
                 Task { @MainActor in
                     if applied != self.setpoint { self.setpoint = applied }
                     self.note(String(format: "Cooling to %.1f °C.", applied)); self.refreshStatus()
@@ -766,10 +782,24 @@ final class CameraModel: ObservableObject {
             do {
                 try cam.set(setting)
                 let a = cam.advanced()
-                Task { @MainActor in self.advanced = a; self.note(description + "."); self.refreshStatus() }
+                Task { @MainActor in
+                    self.rememberZWO(setting)
+                    self.advanced = a; self.note(description + "."); self.refreshStatus() }
             } catch {
                 Task { @MainActor in self.note("\(description): \(error.localizedDescription)", error: true); self.refreshAdvanced() }
             }
+        }
+    }
+
+    /// Saves a ZWO setting for this camera, so connecting sends it again; the camera forgets it at power-off.
+    private func rememberZWO(_ s: AdvancedSetting) {
+        switch s {
+        case .zwoBandwidth(let v): defaults.set(v, forKey: "zwo.bandwidth")
+        case .zwoHighSpeed(let v): defaults.set(v, forKey: "zwo.highSpeed")
+        case .zwoHardwareBin(let v): defaults.set(v, forKey: "zwo.hardwareBin")
+        case .zwoFlip(let v): defaults.set(v, forKey: "zwo.flip")
+        case .zwoAntiDew(let v): defaults.set(v, forKey: "zwo.antiDew")
+        default: break
         }
     }
 

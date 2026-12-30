@@ -169,7 +169,7 @@ public final class SimulatedCamera: CameraBackend {
         let power = target.map { Swift.min(1, Swift.max(0, (20 - $0) / 45 + 0.1 * (temp - $0))) }
         return CoolingInfo(temperature: (temp * 100).rounded() / 100, on: target != nil, warming: false, power: power ?? 0, canSetpoint: true, setpoint: target)
     }
-    public func setCooling(_ celsius: Double) throws { stepTemperature(); target = celsius }
+    public func setCooling(_ celsius: Double) throws { stepTemperature(); target = Swift.min(Swift.max(celsius, -50), 30) }
     public func warmUp() throws { stepTemperature(); target = nil }
     public func gainState() throws -> GainState? { gain }
     public func setPreset(_ mode: GainMode) throws { gain.mode = mode }

@@ -149,9 +149,16 @@ struct CoolingPanel: View {
             Readout("Sensor", c?.temperature.map { String(format: "%.2f °C", $0) } ?? "–")
             Readout("Cooler", c.map { $0.warming ? "warming up" : ($0.on ? "on" : "off") } ?? "–")
             Readout("Power", c?.power.map { String(format: "%.0f%%", 100 * $0) } ?? "–")
+            if let c, c.on, !c.warming, let sp = c.setpoint {
+                Readout("Holding", String(format: "%.1f °C", sp))
+                    .help("The target the camera applied. A camera rounds the target to its own steps and keeps it inside its range.")
+            }
+            let range = model.setpointRange
             HStack(spacing: 6) {
                 Text("Setpoint").font(.system(size: 13.5)).foregroundStyle(.secondary)
-                NumberField(title: "°C", value: $model.setpoint, width: 52, format: .number.precision(.fractionLength(0...1)))
+                NumberField(title: "°C", value: Binding(get: { model.setpoint }, set: { model.setpoint = min(max($0, range.lowerBound), range.upperBound) }),
+                            width: 52, format: .number.precision(.fractionLength(0...1)))
+                    .help(String(format: "Target sensor temperature, %.0f to %.0f °C", range.lowerBound, range.upperBound))
                 Text("°C").font(.system(size: 13.5)).foregroundStyle(.secondary)
                 Spacer()
                 Button("Cool") { model.startCooling() }.buttonStyle(ChipStyle()).help("Turn the cooler on and hold the sensor at the setpoint")
