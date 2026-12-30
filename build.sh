@@ -3,7 +3,7 @@
 #   ./build.sh            build/Astrocam.app and build/Astrocam.dmg
 #   ./build.sh install    the same, then copy the app to /Applications (or ~/Applications)
 # Needs Homebrew's aravis (brew install aravis pkg-config). Aravis, GLib and every other Homebrew library the app
-# loads are copied into the app, and so is Atik's library, so the app needs nothing from Homebrew at run time.
+# loads are copied into the app, and so are the Atik and ZWO libraries, so the app needs nothing from Homebrew at run time.
 set -e
 cd "${0:A:h}"
 export PATH=/opt/homebrew/bin:$PATH
@@ -20,14 +20,15 @@ EXE="$APP/Contents/MacOS/Astrocam"
 install_name_tool -delete_rpath "$PWD/Vendor/lib" "$EXE" 2>/dev/null || true
 
 # --- Libraries -------------------------------------------------------------------------------------------------
-# Walk the load commands of the program and of Atik's library. Each dependency that is not part of macOS is copied
+# Walk the load commands of the program and of the Atik and ZWO libraries. Each dependency that is not part of macOS is copied
 # to Contents/Frameworks under its own file name, given the install name @rpath/NAME, and the load command that
 # named it is rewritten the same way. The walk repeats on each copy, so the whole tree arrives. Atik's libusb and
 # Homebrew's are both libusb-1.0.0.dylib with compatibility version 7.0.0; the app carries one copy, Homebrew's,
-# and Atik's library loads it through @rpath.
-cp Vendor/lib/libatikcameras.dylib "$FW/"
+# and the Atik and ZWO libraries load it through @rpath (ZWO's needs compatibility 5.0.0 or newer, and every libusb
+# symbol it imports is in Homebrew's copy).
+cp Vendor/lib/libatikcameras.dylib Vendor/lib/libASICamera2.dylib "$FW/"
 typeset -A done_
-queue=("$EXE" "$FW/libatikcameras.dylib")
+queue=("$EXE" "$FW/libatikcameras.dylib" "$FW/libASICamera2.dylib")
 resolve() {   # NAME-or-PATH -> real path of a library outside macOS
   local d=$1
   case $d in
@@ -43,7 +44,7 @@ while (( ${#queue} )); do
     case $dep in /usr/lib/*|/System/*) continue ;; esac
     [[ $dep == @executable_path/* || $dep == @loader_path/* ]] && continue
     name=${dep:t}
-    [[ $dep == @rpath/libatikcameras.dylib || $name == ${f:t} ]] && { [[ $f == "$FW/$name" ]] && continue; }
+    [[ $dep == @rpath/libatikcameras.dylib || $dep == @rpath/libASICamera2.dylib || $name == ${f:t} ]] && { [[ $f == "$FW/$name" ]] && continue; }
     if [[ ! -f "$FW/$name" ]]; then
       src=$(resolve "$dep")
       [[ -f $src ]] || { echo "cannot find $dep (needed by $f)"; exit 1; }
@@ -72,6 +73,7 @@ if [[ ! -f build/AppIcon.icns || tools/make_icon.swift -nt build/AppIcon.icns ]]
   iconutil -c icns "$T/AppIcon.iconset" -o build/AppIcon.icns; rm -rf "$T"
 fi
 cp build/AppIcon.icns "$APP/Contents/Resources/"
+cp Vendor/ASICamera2-license.txt "$APP/Contents/Resources/"
 # The newest macOS version any bundled library was built for sets the minimum.
 MINOS=14.0
 for f in "$EXE" "$FW"/*.dylib; do
