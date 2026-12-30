@@ -961,7 +961,18 @@ final class CameraModel: ObservableObject {
         frameSerial += 1
         stats = s
         if sizeChanged { box = nil; starTarget = nil }
-        if !holdLevels, let l = autoLevels.levels(s) { black = l.black; white = l.white }
+        if !holdLevels, let l = autoLevels.levels(s) {
+            // During a run the levels follow the frames smoothly: each frame's own levels wander with the noise,
+            // and taking them as they come made the display and the histogram flicker. A large change, such as
+            // a new exposure time, is taken at once.
+            let span = max(white - black, 1)
+            if running, !sameRaw, !sizeChanged, abs(l.black - black) < 0.5 * span, abs(l.white - white) < 0.5 * span {
+                black += 0.2 * (l.black - black); white += 0.2 * (l.white - white)
+            } else {
+                black = l.black; white = l.white
+            }
+        }
+        updateHistAxis(s, reset: sizeChanged)
         rerender()
         updateBoxStats()
         remeasureStar(resetHistory: false, replaceLast: sameRaw && !sizeChanged)
@@ -982,7 +993,23 @@ final class CameraModel: ObservableObject {
 
     func applyLevels() {
         if let s = stats, let l = autoLevels.levels(s) { black = l.black; white = l.white }
+        updateHistAxis(reset: true)
         rerender()
+    }
+
+    /// The range the histogram plots. It stays put while the levels sit comfortably inside it, so the plot
+    /// does not rescale with every frame of a run; it is refit when a level leaves it or the levels shrink to
+    /// a small part of it.
+    @Published private(set) var histAxis: (lo: Double, hi: Double)?
+
+    func updateHistAxis(_ s: Stats? = nil, reset: Bool = false) {
+        guard let s = s ?? stats else { histAxis = nil; return }
+        let span = max(white - black, 8)
+        if !reset, let a = histAxis, a.lo <= black, a.hi >= white, span >= 0.3 * (a.hi - a.lo) { return }
+        let lo = max(Double(s.min), black - 0.6 * span, 0)
+        let hi = min(Double(s.max), white + 0.6 * span, 65535)
+        let lo2 = min(lo, black)
+        histAxis = (lo2.rounded(.down), max(hi, white, lo2 + 8).rounded(.up))
     }
 
     /// Manual levels from the histogram or the fields.
@@ -990,6 +1017,7 @@ final class CameraModel: ObservableObject {
         if autoLevels != .manual { autoLevels = .manual }
         let b = min(max(b, 0), 65534)
         black = b; white = min(max(w, b + 1), 65535)
+        updateHistAxis()
         rerender()
     }
 

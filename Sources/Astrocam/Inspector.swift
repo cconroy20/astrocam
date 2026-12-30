@@ -99,6 +99,7 @@ struct Histogram: View {
     /// that has been dragged past either end at that end.
     private var axis: (lo: Double, hi: Double) {
         if let f = frozenAxis { return (min(f.lo, model.black), max(f.hi, model.white)) }
+        if let a = model.histAxis { return (min(a.lo, model.black), max(a.hi, model.white)) }
         let span = max(model.white - model.black, 8)
         let lo = max(Double(stats.min), model.black - 0.4 * span)
         let hi = min(Double(stats.max), model.white + 0.4 * span)
