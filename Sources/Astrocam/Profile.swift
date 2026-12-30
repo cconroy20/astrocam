@@ -1,6 +1,6 @@
 import SwiftUI
 import Charts
-import AtikCore
+import AstroCore
 
 /// The measured source's radial profile, in its own window: each pixel's value above the sky vs. its
 /// distance from the centroid, out to the edge of the sky annulus. It follows the source as new frames arrive.

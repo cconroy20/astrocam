@@ -91,8 +91,9 @@ public enum FITS {
         if !meta.observer.isEmpty { c.append(FITSCard("OBSERVER", .string(meta.observer))) }
         let cam = f.camera
         c += [
-            FITSCard("INSTRUME", .string(cam.model.isEmpty ? "Atik" : cam.model)),
+            FITSCard("INSTRUME", .string(cam.model.isEmpty ? "unknown camera" : cam.model)),
             FITSCard("CAMSER", .string(cam.serial), "camera serial number"),
+            FITSCard("DRIVER", .string(cam.driver.rawValue), "library that read the camera"),
             FITSCard("XBINNING", .int(f.binX)),
             FITSCard("YBINNING", .int(f.binY)),
             FITSCard("XORGSUBF", .int(f.x), "subframe origin, unbinned pixels"),
@@ -109,10 +110,21 @@ public enum FITS {
                   FITSCard("OFFSET", .int(a.offset), "camera offset setting")]
         }
         if let r = f.speed { c.append(FITSCard("READOUT", .string(r.short), "exposure speed mode")) }
-        if f.kind.closed { c.append(FITSCard("COMMENT", nil, "No shutter: the lens must be capped for a dark or bias.")) }
+        if f.bitDepth != 16 || f.gainDB != nil || cam.driver == .aravis {
+            // Counts are as the camera sent them: a 12-bit format runs from 0 to 4095, not scaled to 16 bits.
+            c.append(FITSCard("BITDEPTH", .int(f.bitDepth), "bits in the pixel format; counts are unscaled"))
+            if cam.adcBits > 0 { c.append(FITSCard("ADCBITS", .int(cam.adcBits), "sensor converter depth")) }
+            if !f.pixelFormat.isEmpty { c.append(FITSCard("PIXFMT", .string(f.pixelFormat), "camera pixel format")) }
+        }
+        if let g = f.gainDB { c.append(FITSCard("GAIN", .double(g, 2), "dB")) }
+        if let b = f.blackLevel { c.append(FITSCard("BLKLEVEL", .double(b, 3), "percent")) }
+        if let t = f.deviceTemperature { c.append(FITSCard("DEVTEMP", .double(t, 1), "C, camera body")) }
+        if f.mirrorX || f.mirrorY { c.append(FITSCard("MIRROR", .string((f.mirrorX ? "X" : "") + (f.mirrorY ? "Y" : "")), "image mirrored in the camera")) }
+        if f.kind.closed && cam.driver != .aravis { c.append(FITSCard("COMMENT", nil, "No shutter: the lens must be capped for a dark or bias.")) }
         c += meta.extra
-        c.append(FITSCard("SWCREATE", .string("Atik Camera (Swift)"), "software"))
-        c.append(FITSCard("SDKVER", .int(cam.sdkVersion), "Atik SDK version"))
+        c.append(FITSCard("SWCREATE", .string("Astrocam (Swift)"), "software"))
+        if cam.driver == .atik { c.append(FITSCard("SDKVER", .int(cam.sdkVersion), "Atik SDK version")) }
+        if cam.driver == .aravis { c.append(FITSCard("ARAVIS", .string(cam.driverVersion), "Aravis version")) }
         return c
     }
 
@@ -162,21 +174,21 @@ public enum FITS {
             }
             pos += 2880
         }
-        guard done else { throw AtikError("not a FITS file: no END card") }
+        guard done else { throw CameraError("not a FITS file: no END card") }
         func int(_ k: String) -> Int? { header[k].flatMap { Int($0) } }
         let bitpix = int("BITPIX") ?? 0
-        guard [8, 16, 32, -32, -64].contains(bitpix) else { throw AtikError("BITPIX \(bitpix) is not an image type") }
+        guard [8, 16, 32, -32, -64].contains(bitpix) else { throw CameraError("BITPIX \(bitpix) is not an image type") }
         let naxis = int("NAXIS") ?? 0
         guard naxis >= 2, let w = int("NAXIS1"), let h = int("NAXIS2"), w > 0, h > 0 else {
-            throw AtikError("the primary HDU holds no 2-D image")
+            throw CameraError("the primary HDU holds no 2-D image")
         }
         for k in stride(from: 3, through: naxis, by: 1) where (int("NAXIS\(k)") ?? 1) != 1 {
-            throw AtikError("the image is a cube; only 2-D images can be opened")
+            throw CameraError("the image is a cube; only 2-D images can be opened")
         }
         let (n, o1) = w.multipliedReportingOverflow(by: h)
-        guard !o1, n <= 1 << 28 else { throw AtikError("the image is too large") }
+        guard !o1, n <= 1 << 28 else { throw CameraError("the image is too large") }
         let bytes = abs(bitpix) / 8
-        guard d.count >= pos + n * bytes else { throw AtikError("FITS file is truncated") }
+        guard d.count >= pos + n * bytes else { throw CameraError("FITS file is truncated") }
         let zero = header["BZERO"].flatMap { Double($0) } ?? 0
         let scale = header["BSCALE"].flatMap { Double($0) } ?? 1
 

@@ -63,7 +63,7 @@ public enum ImageStats {
         st.mean = sum / Double(st.count)
         st.std = (Swift.max(0, sum2 / Double(st.count) - st.mean * st.mean)).squareRoot()
         st.median = Double(st.percentile(0.5))
-        st.saturated = hist[Stats.saturationLevel...].reduce(0) { $0 + Int($1) }
+        st.saturated = hist[min(f.saturationLevel, 65535)...].reduce(0) { $0 + Int($1) }
         return st
     }
 }
@@ -129,7 +129,7 @@ public enum StarMeter {
                     let d = hypot(Double(px) - cx, Double(py) - cy)
                     guard d <= a else { continue }
                     let q = p - m.sky
-                    if p >= Double(Stats.saturationLevel) { sat = true }
+                    if p >= Double(f.saturationLevel) { sat = true }
                     peak = Swift.max(peak, q)
                     samples.append((d, q))
                     if q > 0 { sx += q * Double(px); sy += q * Double(py); s += q }

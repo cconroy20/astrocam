@@ -1,7 +1,7 @@
 import SwiftUI
 import Combine
 import AppKit
-import AtikCore
+import AstroCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let m = model else { return .terminateNow }
-            guard m.connected, m.cooling?.on == true, ProcessInfo.processInfo.environment["ATIK_SNAPSHOT"] == nil else {
+            guard m.connected, m.cooling?.on == true, ProcessInfo.processInfo.environment["ASTRO_SNAPSHOT"] == nil else {
                 m.shutdown(warm: false)
                 return .terminateNow
             }
@@ -33,44 +33,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Debug hook for checking the layout: ATIK_SNAPSHOT=out.png draws the window into a PNG and quits.
-    /// ATIK_SIM=1 connects the simulated camera and takes one frame; ATIK_OPEN=file.fits opens a file;
-    /// ATIK_STAR=x,y measures a star; ATIK_BOX=x,y,w,h draws a box; ATIK_SUBFRAME=1 makes the box the readout region.
+    /// Debug hook for checking the layout: ASTRO_SNAPSHOT=out.png draws the window into a PNG and quits.
+    /// ASTRO_SIM=1 connects the simulated camera and takes one frame; ASTRO_OPEN=file.fits opens a file;
+    /// ASTRO_STAR=x,y measures a star; ASTRO_BOX=x,y,w,h draws a box; ASTRO_SUBFRAME=1 makes the box the readout region.
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         MainActor.assumeIsolated {
             guard let m = model else { return }
-            if env["ATIK_SIM"] != nil {
+            if env["ASTRO_SIM"] != nil {
                 m.selection = "sim"
-                if let k = env["ATIK_SCENE"], let kind = SimSceneKind(rawValue: k) { m.simScene.kind = kind }
-                if env["ATIK_BGMODEL"] != nil { m.bgShowModel = true }
+                if let k = env["ASTRO_SCENE"], let kind = SimSceneKind(rawValue: k) { m.simScene.kind = kind }
+                if env["ASTRO_BGMODEL"] != nil { m.bgShowModel = true }
                 m.connect()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     MainActor.assumeIsolated {
-                        if let e = env["ATIK_EXP"].flatMap(Double.init) { m.exposure = e }
+                        if let e = env["ASTRO_EXP"].flatMap(Double.init) { m.exposure = e }
                         m.expose()
                     }
                 }
-            } else if let f = env["ATIK_OPEN"] {
+            } else if let f = env["ASTRO_OPEN"] {
                 m.open(URL(fileURLWithPath: f))
             } else {
                 m.rescan(connectIfOne: true)
             }
         }
-        if env["ATIK_SWEEP"] != nil {
+        if env["ASTRO_SWEEP"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { MainActor.assumeIsolated { if let m = self.model { self.sweep(m) } } }
         }
-        guard let out = env["ATIK_SNAPSHOT"] else { return }
-        let wait = Double(env["ATIK_WAIT"] ?? "") ?? 6
+        guard let out = env["ASTRO_SNAPSHOT"] else { return }
+        let wait = Double(env["ASTRO_WAIT"] ?? "") ?? 6
         DispatchQueue.main.asyncAfter(deadline: .now() + wait - 1.5) {
             MainActor.assumeIsolated {
                 guard let m = self.model else { return }
-                if let s = env["ATIK_STAR"]?.split(separator: ",").compactMap({ Double($0) }), s.count == 2 {
+                if let s = env["ASTRO_STAR"]?.split(separator: ",").compactMap({ Double($0) }), s.count == 2 {
                     m.measureStar(at: CGPoint(x: s[0], y: s[1]))
-                    if env["ATIK_ANNULUS"] != nil { m.showAnnulus = true }
-                    // ATIK_PROFILE=out.png draws the profile window's content into a PNG as well.
-                    if let pp = env["ATIK_PROFILE"] {
-                        let r = ImageRenderer(content: ProfileView(model: m, logScale: env["ATIK_PROFILE_LOG"] != nil, binned: env["ATIK_PROFILE_BIN"] != nil).frame(width: 680, height: 500))
+                    if env["ASTRO_ANNULUS"] != nil { m.showAnnulus = true }
+                    // ASTRO_PROFILE=out.png draws the profile window's content into a PNG as well.
+                    if let pp = env["ASTRO_PROFILE"] {
+                        let r = ImageRenderer(content: ProfileView(model: m, logScale: env["ASTRO_PROFILE_LOG"] != nil, binned: env["ASTRO_PROFILE_BIN"] != nil).frame(width: 680, height: 500))
                         r.scale = 2
                         if let cg = r.cgImage {
                             let rep = NSBitmapImageRep(cgImage: cg)
@@ -78,12 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                 }
-                if let b = env["ATIK_BOX"]?.split(separator: ",").compactMap({ Int($0) }), b.count == 4 {
+                if let b = env["ASTRO_BOX"]?.split(separator: ",").compactMap({ Int($0) }), b.count == 4 {
                     m.box = PixelRect(x: b[0], y: b[1], width: b[2], height: b[3])
                 }
-                if env["ATIK_SUBFRAME"] != nil { m.useBoxAsSubframe() }
-                if env["ATIK_SUBFRAME"] == "2" { m.expose() }
-                if let st = env["ATIK_STRETCH"], let s = Stretch(rawValue: st) { m.stretch = s }
+                if env["ASTRO_SUBFRAME"] != nil { m.useBoxAsSubframe() }
+                if env["ASTRO_SUBFRAME"] == "2" { m.expose() }
+                if let st = env["ASTRO_STRETCH"], let s = Stretch(rawValue: st) { m.stretch = s }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
@@ -397,7 +397,7 @@ struct ImageCommands: Commands {
 }
 
 @main
-struct AtikCameraApp: App {
+struct AstrocamApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     private var model: CameraModel { delegate.shared }
 

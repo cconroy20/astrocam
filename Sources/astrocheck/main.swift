@@ -1,0 +1,169 @@
+import Foundation
+import AstroCore
+
+// Smoke test for the Swift camera layer.
+//   astrocheck                  list the cameras on USB, Atik and Chameleon (Aravis) alike
+//   astrocheck info [N]         connect to camera N (default 0) and print its settings
+//   astrocheck expose S [FILE]  one S-second frame, with min, max and mean; FILE gets a FITS copy
+//   astrocheck exptest [S ...]  frames at several exposures; checks the exposure read back
+//   astrocheck live [S [N]]     N frames (default 30) of a live stream at S seconds, with the frame rate
+//   astrocheck sim [FILE]       run the simulated camera, check the FITS round trip and star measurement
+// Set ASTRO_CAMERA=N to choose camera N from the list for every command.
+
+func run(_ cam: CameraBackend, seconds: Double, kind: FrameKind = .light) throws -> Frame {
+    try cam.begin(exposure: seconds, kind: kind, bin: 1, subframe: nil)
+    let t0 = Date()
+    while !cam.poll().ready {
+        Thread.sleep(forTimeInterval: 0.005)
+        if Date().timeIntervalSince(t0) > seconds + 30 { cam.abort(); throw CameraError("timed out waiting for the image") }
+    }
+    let f = try cam.finish()
+    print(String(format: "frame %dx%d, %d-bit %@, in %.3f s", f.width, f.height, f.bitDepth, f.pixelFormat, Date().timeIntervalSince(t0)))
+    return f
+}
+
+func pick(_ n: Int? = nil) throws -> (DeviceInfo, CameraBackend) {
+    let devs = Devices.scan()
+    let i = n ?? Int(ProcessInfo.processInfo.environment["ASTRO_CAMERA"] ?? "") ?? 0
+    guard devs.indices.contains(i) else { throw CameraError("no camera \(i): \(devs.count) found") }
+    return (devs[i], try Devices.open(devs[i]))
+}
+
+func describe(_ f: Frame) {
+    let s = ImageStats.compute(f)
+    print(String(format: "min %d  max %d  mean %.1f  median %.0f  std %.1f  saturated %d", s.min, s.max, s.mean, s.median, s.std, s.saturated))
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+do {
+    switch args.first {
+    case nil:
+        print("Atik SDK \(AtikSDK.version), Aravis \(Aravis.version)")
+        let devs = Devices.scan()
+        if devs.isEmpty { print("no cameras found") }
+        for (i, d) in devs.enumerated() { print("  [\(i)] \(d.driver.rawValue)  \(d.name)  serial \(d.serial)") }
+    case "exptest":
+        // Does the camera honor the exposure time? For each time: the time the camera reports, the wall time
+        // from start to image ready, and the median, 99th percentile and maximum of the frame.
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let times = args.count > 1 ? args.dropFirst().compactMap(Double.init) : [0.001, 0.005, 0.02, 0.05]
+        print("  set (s)   reported (s)  ratio   wall (s)   min  median  p99  max  mean")
+        var bad = false
+        for t in times {
+            let f = try run(cam, seconds: t)
+            let st = ImageStats.compute(f)
+            let ratio = f.exposure / t
+            if abs(ratio - 1) > 0.05 && t >= 0.0005 { bad = true }
+            print(String(format: "  %-9g %-13.6g %-7.3f %.3f   %d  %.0f  %d  %d  %.1f", t, f.exposure, ratio, 0.0, st.min, st.median, st.percentile(0.99), st.max, st.mean))
+        }
+        print(bad ? "CHECK FAILED: a read-back exposure differs from the request by more than 5%" : "check passed: read-back exposures match the requests within 5%")
+    case "format":
+        // astrocheck format FORMAT [SECONDS [GAIN_DB]]: one frame in a pixel format, with the low bits of the counts
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        var st = try cam.settings() ?? CameraSettings()
+        st.pixelFormat = args.count > 1 ? args[1] : "Mono16"
+        if args.count > 3 { st.gain = Double(args[3]) ?? 0 }
+        print("applied: \(try cam.apply(st))")
+        let f = try run(cam, seconds: args.count > 2 ? Double(args[2]) ?? 0.02 : 0.02)
+        describe(f)
+        var low = 0
+        for v in f.pixels { low |= Int(v) & 0xF }
+        print("bit depth \(f.bitDepth); OR of the low four bits over all pixels: 0x\(String(low, radix: 16)); gain \(f.gainDB ?? -1) dB")
+    case "longexp":
+        // astrocheck longexp S...: exposures of seconds, with the frame-rate limit off; reports the time read back
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        var st = try cam.settings() ?? CameraSettings()
+        st.frameRate = 0; st.pixelFormat = "Mono16"
+        _ = try cam.apply(st)
+        for t in args.dropFirst().compactMap(Double.init) {
+            let t0 = Date()
+            let f = try run(cam, seconds: t)
+            print(String(format: "set %g s, read back %.4f s, wall %.2f s, median %.0f", t, f.exposure, Date().timeIntervalSince(t0), ImageStats.compute(f).median))
+        }
+    case "live":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        guard cam.supportsLive else { throw CameraError("this camera has no live stream") }
+        let secs = args.count > 1 ? Double(args[1]) ?? 0.02 : 0.02
+        let n = args.count > 2 ? Int(args[2]) ?? 30 : 30
+        try cam.startLive(exposure: secs, bin: 1, subframe: nil)
+        var got = 0, t0 = Date(), last = Date()
+        while got < n {
+            if let f = try cam.nextFrame(timeout: 0.1) {
+                if got == 0 { t0 = Date() }
+                got += 1; last = Date()
+                if got == 1 || got == n { print("frame \(got): \(f.width)x\(f.height) exposure \(f.exposure) s"); describe(f) }
+            } else if Date().timeIntervalSince(last) > secs + 5 { throw CameraError("no frame for \(secs + 5) s") }
+        }
+        let dt = Date().timeIntervalSince(t0)
+        print(String(format: "%d frames in %.2f s: %.1f frames/s (camera reports %.1f)", n - 1, dt, Double(n - 1) / dt, cam.frameRate() ?? 0))
+        cam.stopLive()
+    case "info", "expose":
+        let (d, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let p = cam.properties
+        print("\(p.model)  serial \(p.serial)  driver \(d.driver.rawValue)  \(p.width)x\(p.height) at \(p.pixelX) µm  link \(p.linkSpeed.isEmpty ? "n/a" : p.linkSpeed)  ADC \(p.adcBits) bit")
+        if d.driver == .aravis {
+            if let k = cam.capabilities().chameleon {
+                print(String(format: "exposure %.6g–%.6g s  gain %@ dB  formats %@  max bin %d  frame rate %@  black level %@  gamma %@",
+                             k.exposureMin, k.exposureMax, k.hasGain ? "\(k.gainMin!)–\(k.gainMax!)" : "n/a", k.pixelFormats.joined(separator: ","), k.maxBin,
+                             k.hasFrameRate ? "\(k.frameRateMin!)–\(k.frameRateMax!) Hz" : "n/a", k.hasBlackLevel ? "\(k.blackMin!)–\(k.blackMax!) %" : "n/a",
+                             k.hasGamma ? "\(k.gammaMin!)–\(k.gammaMax!)" : "n/a"))
+                print("  region steps x \(k.xIncrement) y \(k.yIncrement) w \(k.widthIncrement) h \(k.heightIncrement); mirror \(k.hasReverse)  bin mode \(k.hasBinningMode)  temperature \(cam.deviceTemperature().map { String(format: "%.1f C", $0) } ?? "n/a")")
+            }
+            if let s = try cam.settings() { print("settings: \(s)") }
+        } else {
+            let c = try cam.cooling()
+            print("sensor \(c.temperature.map { String(format: "%.2f C", $0) } ?? "?")  cooler on \(c.on)  power \(c.power ?? -1)")
+            if let g = try cam.gainState() {
+                print("gain mode \(g.mode.rawValue)  gain \(g.active.gain)  offset \(g.active.offset)  custom range \(g.gainMin)–\(g.gainMax)")
+            }
+            if let r = try cam.readoutSpeed() { print("readout \(r.short)") }
+            if args.first == "info" {
+                let caps = cam.capabilities()
+                print(String(format: "camera flags 0x%x  cooling flags 0x%x  color %@  continuous %@  fast %@", caps.cameraFlags,
+                             caps.coolingFlags, caps.color ? "yes" : "no", caps.continuousSupported ? "yes" : "no", caps.fastMode ? "yes" : "no"))
+                print("  has: " + caps.cameraList.filter(\.1).map(\.0).joined(separator: ", "))
+                print("  cooler range \(c.minLevel)–\(c.maxLevel), level \(c.level)")
+                for o in cam.advanced().options { print("  option \(o.id) \(o.name): \(o.display)   [\(o.hex)]") }
+            }
+        }
+        if args.first == "expose" {
+            let secs = args.count > 1 ? Double(args[1]) ?? 0.001 : 0.001
+            let f = try run(cam, seconds: secs)
+            describe(f)
+            if args.count > 2 {
+                let url = URL(fileURLWithPath: args[2])
+                try FITS.write(f, to: url)
+                print("wrote \(url.path)")
+            }
+        }
+    case "sim":
+        let cam = SimulatedCamera()
+        let f = try run(cam, seconds: 0.2)
+        describe(f)
+        let url = URL(fileURLWithPath: args.count > 1 ? args[1] : NSTemporaryDirectory() + "astrocheck_sim.fits")
+        try FITS.write(f, to: url)
+        let back = try FITS.read(url)
+        print("FITS round trip \(back.pixels == f.pixels ? "identical" : "DIFFERS")  \(back.width)x\(back.height)  EXPTIME \(back.header["EXPTIME"] ?? "?")")
+        // Measure the brightest pixel's star.
+        let i = f.pixels.indices.max { f.pixels[$0] < f.pixels[$1] }!
+        if let m = StarMeter.measure(f, x: Double(i % f.width), y: Double(i / f.width)) {
+            print(String(format: "star at (%.2f, %.2f)  FWHM %.2f px  HFD %.2f px  peak %.0f  sky %.0f  SNR %.0f  saturated %@",
+                         m.x, m.y, m.fwhm, m.hfd, m.peak, m.sky, m.snr, m.saturated ? "yes" : "no"))
+        }
+        let t0 = Date()
+        let s = ImageStats.compute(f)
+        let t1 = Date()
+        _ = Render.image(f, black: Double(s.percentile(0.001)), white: Double(s.percentile(0.999)), stretch: .asinh)
+        print(String(format: "stats %.0f ms, render %.0f ms", 1000 * t1.timeIntervalSince(t0), 1000 * Date().timeIntervalSince(t1)))
+    default:
+        print("usage: astrocheck [info | expose SECONDS [FILE] | exptest [SECONDS ...] | live [SECONDS [N]] | sim [FILE]]")
+    }
+} catch {
+    print("error: \(error.localizedDescription)")
+    exit(1)
+}

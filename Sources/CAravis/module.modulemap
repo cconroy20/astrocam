@@ -1,0 +1,5 @@
+module CAravis [system] {
+    header "shim.h"
+    link "aravis-0.8"
+    export *
+}

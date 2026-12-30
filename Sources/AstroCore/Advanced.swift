@@ -10,6 +10,11 @@ public struct Capabilities: Sendable {
     public var color = false
     public var continuousSupported = false
     public var fastMode = false
+    /// Which controls the camera has. The Atik cameras have cooling, gain presets, a readout speed and the option
+    /// table; the Chameleon has gain in dB, black level, pixel formats, binning and a frame-rate limit.
+    public var driver: CameraDriver = .atik
+    public var hasCooling = true, hasPresets = true, hasReadoutSpeed = true, hasAdvanced = true
+    public var chameleon: ChameleonCaps?
 
     public static let cameraFlagNames: [(Int, String)] = [
         (1, "readout FIFO"), (2, "external trigger"), (4, "preview mode"), (8, "subsampled readout"),
@@ -142,7 +147,7 @@ extension AtikSDKCamera {
 
 extension SimulatedCamera {
     public func capabilities() -> Capabilities {
-        Capabilities(cameraFlags: 1 | 4 | 8 | 256, ccdFlags: 0, coolingFlags: 0x1f, color: false, continuousSupported: false)
+        Capabilities(cameraFlags: 1 | 4 | 8 | 256, ccdFlags: 0, coolingFlags: 0x1f, color: false, continuousSupported: false, driver: .sim)
     }
 
     public func advanced() -> AdvancedState {
@@ -167,7 +172,7 @@ extension SimulatedCamera {
         case .hotPixelRemoval(let on): simHotPixels = on
         case .option(let id, let v): simOptions[id] = Int(v)
         case .coolerPower: break
-        default: throw AtikError("not available on this camera")
+        default: throw CameraError("not available on this camera")
         }
     }
 }

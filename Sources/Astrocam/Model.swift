@@ -1,6 +1,6 @@
 import SwiftUI
 import AppKit
-import AtikCore
+import AstroCore
 
 /// The file types a saved frame is written as. PNG is the frame as displayed: the stretch, levels, color map
 /// and Invert, at full resolution, without the grid or box overlays.
@@ -259,8 +259,8 @@ final class CameraModel: ObservableObject {
     @Published private(set) var log: [LogLine] = []
 
     private let defaults = UserDefaults.standard
-    private let cameraQueue = DispatchQueue(label: "atik.camera", qos: .userInitiated)
-    private let imageQueue = DispatchQueue(label: "atik.image", qos: .userInitiated)
+    private let cameraQueue = DispatchQueue(label: "astro.camera", qos: .userInitiated)
+    private let imageQueue = DispatchQueue(label: "astro.image", qos: .userInitiated)
     private var camera: CameraBackend?                    // touched only on cameraQueue after connect
     private var statusTimer: Timer?
     private var pollTimer: Timer?
@@ -273,7 +273,7 @@ final class CameraModel: ObservableObject {
     private var displayVersion = 0
     private var rendering = false
     private var renderPending = false
-    private let processQueue = DispatchQueue(label: "atik.background", qos: .userInitiated)
+    private let processQueue = DispatchQueue(label: "astro.background", qos: .userInitiated)
     private var rawSerial = 0                             // counts raw frames handed to show()
     private var shownRawSerial = 0                        // the raw frame the shown frame came from
     private var processing = false

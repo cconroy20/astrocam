@@ -1,21 +1,24 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// Atik's SDK library and libusb sit in Vendor/lib with @rpath install names. The app bundle carries both in
-// Contents/Frameworks; `swift run` finds them through the second rpath.
+// Atik's SDK library and libusb sit in Vendor/lib with @rpath install names. Aravis comes from Homebrew
+// (brew install aravis); pkg-config supplies its header and library flags. build.sh copies both sets of
+// libraries into the app bundle's Contents/Frameworks; `swift run` finds the Atik ones through the second rpath.
 let vendor = Context.packageDirectory + "/Vendor/lib"
 
 let package = Package(
-    name: "AtikCamera",
+    name: "Astrocam",
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "CAtik", path: "Sources/CAtik",
                 linkerSettings: [.unsafeFlags(["-L", vendor, "-latikcameras"])]),
-        .target(name: "AtikCore", dependencies: ["CAtik"], path: "Sources/AtikCore"),
-        .executableTarget(name: "AtikCamera", dependencies: ["AtikCore"], path: "Sources/AtikCamera",
+        .systemLibrary(name: "CAravis", path: "Sources/CAravis", pkgConfig: "aravis-0.8",
+                       providers: [.brew(["aravis"])]),
+        .target(name: "AstroCore", dependencies: ["CAtik", "CAravis"], path: "Sources/AstroCore"),
+        .executableTarget(name: "Astrocam", dependencies: ["AstroCore"], path: "Sources/Astrocam",
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                                                          "-Xlinker", "-rpath", "-Xlinker", vendor])]),
-        .executableTarget(name: "atikcheck", dependencies: ["AtikCore"], path: "Sources/atikcheck",
+        .executableTarget(name: "astrocheck", dependencies: ["AstroCore"], path: "Sources/astrocheck",
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", vendor])]),
     ]
 )

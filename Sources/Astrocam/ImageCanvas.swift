@@ -1,6 +1,6 @@
 import SwiftUI
 import AppKit
-import AtikCore
+import AstroCore
 
 /// The frame display. Scrolling or a pinch zooms about the pointer, a click and drag pans,
 /// shift-drag draws a statistics box, a click measures the nearest source, a double click fits the frame.

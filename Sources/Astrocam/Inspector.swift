@@ -1,6 +1,6 @@
 import SwiftUI
 import Charts
-import AtikCore
+import AstroCore
 
 /// The right column: display levels, frame statistics, the box, the star and the log.
 struct InspectorColumn: View {

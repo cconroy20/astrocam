@@ -1,6 +1,6 @@
 import SwiftUI
 import Charts
-import AtikCore
+import AstroCore
 
 /// The left column: camera, cooling, exposure, sensor and saving.
 struct ControlColumn: View {
@@ -9,7 +9,7 @@ struct ControlColumn: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                if model.connected && ProcessInfo.processInfo.environment["ATIK_OPTIONS"] != nil { OptionsPanel(model: model) }   // snapshot hook
+                if model.connected && ProcessInfo.processInfo.environment["ASTRO_OPTIONS"] != nil { OptionsPanel(model: model) }   // snapshot hook
                 CameraPanel(model: model)
                 if model.connected { CoolingPanel(model: model) }
                 if model.connected && model.isSimulated { SimulatorPanel(model: model) }

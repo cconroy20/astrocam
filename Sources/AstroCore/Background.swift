@@ -400,6 +400,8 @@ extension Frame {
         var g = Frame(pixels: p, width: width, height: height, x: x, y: y, binX: binX, binY: binY)
         g.exposure = exposure; g.start = start; g.kind = kind; g.temperature = temperature
         g.setpoint = setpoint; g.gain = gain; g.speed = speed; g.camera = camera
+        g.gainDB = gainDB; g.blackLevel = blackLevel; g.pixelFormat = pixelFormat; g.bitDepth = bitDepth
+        g.deviceTemperature = deviceTemperature; g.mirrorX = mirrorX; g.mirrorY = mirrorY
         return g
     }
 

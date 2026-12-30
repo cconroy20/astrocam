@@ -8,7 +8,7 @@ import CAtik
 // (serial 31) on 2026-12-29: temperatures in hundredths of a degree C, gain and offset through
 // camera-specific options, image sizes reported after binning.
 
-public struct AtikError: LocalizedError {
+public struct CameraError: LocalizedError {
     public let message: String
     public init(_ message: String) { self.message = message }
     public var errorDescription: String? { message }
@@ -20,15 +20,26 @@ let errorNames = ["OK", "invalid parameter", "not connected", "not implemented",
 func check(_ code: Int32, _ what: String) throws {
     if code != 0 {
         let name = (0..<errorNames.count).contains(Int(code)) ? errorNames[Int(code)] : "error \(code)"
-        throw AtikError("\(what): \(name)")
+        throw CameraError("\(what): \(name)")
     }
 }
 
+/// Which library talks to a camera.
+public enum CameraDriver: String, Sendable {
+    case atik, aravis, sim
+    public var label: String { switch self { case .atik: "Atik SDK"; case .aravis: "Aravis"; case .sim: "simulator" } }
+}
+
 public struct DeviceInfo: Identifiable, Hashable, Sendable {
-    public let index: Int
+    public let index: Int                 // the driver's own index (Atik SDK device number)
     public let name: String
     public let serial: String
-    public var id: String { "\(index)-\(serial)" }
+    public var driver: CameraDriver = .atik
+    public var deviceID = ""              // Aravis device id
+    public var id: String { "\(driver.rawValue)-\(serial.isEmpty ? String(index) : serial)" }
+    public init(index: Int, name: String, serial: String, driver: CameraDriver = .atik, deviceID: String = "") {
+        self.index = index; self.name = name; self.serial = serial; self.driver = driver; self.deviceID = deviceID
+    }
 }
 
 public struct CameraProperties: Sendable {
@@ -36,6 +47,13 @@ public struct CameraProperties: Sendable {
     public var width = 0, height = 0
     public var pixelX = 0.0, pixelY = 0.0
     public var sdkVersion = 0
+    public var driver: CameraDriver = .atik
+    public var driverVersion = ""         // e.g. "0.8.37" for Aravis
+    /// The sensor's converter depth in bits, when the camera reports it (0 when not).
+    public var adcBits = 0
+    /// The USB link speed a camera reports, e.g. "SuperSpeed"; empty when it does not say.
+    public var linkSpeed = ""
+    public var superSpeed: Bool { linkSpeed.isEmpty || linkSpeed.lowercased().contains("super") }
 }
 
 public struct CoolingInfo: Sendable {
@@ -108,6 +126,14 @@ public struct Frame: Sendable {
     public var gain: GainState?
     public var speed: ReadoutSpeed?
     public var camera = CameraProperties()
+    // Chameleon (Aravis) cameras: gain in dB, the pixel format and its bit depth, the camera's temperature.
+    public var gainDB: Double?
+    public var blackLevel: Double?
+    public var pixelFormat = ""
+    /// Bits in the pixel format. Counts run from 0 to 2^bitDepth − 1 and are kept as the camera sent them.
+    public var bitDepth = 16
+    public var deviceTemperature: Double?
+    public var mirrorX = false, mirrorY = false
     /// The values as real numbers, when processing has made them fractional (background removal);
     /// `pixels` then holds the same values rounded, for statistics and measurement.
     public var real: [Float]?
@@ -115,6 +141,10 @@ public struct Frame: Sendable {
     public init(pixels: [UInt16], width: Int, height: Int, x: Int = 0, y: Int = 0, binX: Int = 1, binY: Int = 1) {
         self.pixels = pixels; self.width = width; self.height = height; self.x = x; self.y = y; self.binX = binX; self.binY = binY
     }
+    /// The largest count the format can hold.
+    public var fullScale: Int { (1 << min(max(bitDepth, 1), 16)) - 1 }
+    /// Counts at or above this are called saturated: 99.2% of full scale, as 65000 is of 16 bits.
+    public var saturationLevel: Int { max(1, fullScale * 65000 / 65535) }
     public func value(_ px: Int, _ py: Int) -> UInt16? {
         guard px >= 0, py >= 0, px < width, py < height else { return nil }
         return pixels[py * width + px]
@@ -145,6 +175,83 @@ public protocol CameraBackend: AnyObject {
     func abort()
     func finish() throws -> Frame
     func close()
+
+    // The members below serve the Chameleon (Aravis) cameras; the defaults say "not available".
+    /// The settings the camera holds now (gain, pixel format, ...); nil for cameras without them.
+    func settings() throws -> CameraSettings?
+    /// Applies the settings and returns what the camera reports back (it rounds to its own steps).
+    func apply(_ s: CameraSettings) throws -> CameraSettings
+    /// Sets the exposure time during a live stream and returns the time the camera holds.
+    func setLiveExposure(_ seconds: Double) throws -> Double
+    /// False when the connection has been lost (unplugged, or the camera stopped answering).
+    func isAlive() -> Bool
+    func frameRate() -> Double?
+    func deviceTemperature() -> Double?
+    /// True when the camera streams frames: Loop then uses `startLive`, `nextFrame` and `stopLive`.
+    var supportsLive: Bool { get }
+    func startLive(exposure: Double, bin: Int, subframe: Subframe?) throws
+    /// The next frame of a live stream, or nil when none arrived within `timeout` seconds.
+    func nextFrame(timeout: Double) throws -> Frame?
+    func stopLive()
+}
+
+public extension CameraBackend {
+    func settings() throws -> CameraSettings? { nil }
+    func apply(_ s: CameraSettings) throws -> CameraSettings { throw CameraError("this camera has no such settings") }
+    func setLiveExposure(_ seconds: Double) throws -> Double { seconds }
+    func isAlive() -> Bool { true }
+    func frameRate() -> Double? { nil }
+    func deviceTemperature() -> Double? { nil }
+    var supportsLive: Bool { false }
+    func startLive(exposure: Double, bin: Int, subframe: Subframe?) throws { throw CameraError("this camera does not stream") }
+    func nextFrame(timeout: Double) throws -> Frame? { nil }
+    func stopLive() {}
+}
+
+/// What the Chameleon (Aravis) cameras can do, read once at connection.
+public struct ChameleonCaps: Sendable {
+    public var exposureMin = 0.0001, exposureMax = 60.0           // seconds
+    public var gainMin: Double?, gainMax: Double?                  // dB
+    public var pixelFormats: [String] = []
+    public var maxBin = 1
+    public var frameRateMin: Double?, frameRateMax: Double?        // Hz
+    public var blackMin: Double?, blackMax: Double?                // percent
+    public var gammaMin: Double?, gammaMax: Double?
+    /// Offsets and sizes of a region must be multiples of these (in binned pixels).
+    public var xIncrement = 1, yIncrement = 1, widthIncrement = 1, heightIncrement = 1
+    public var minWidth = 16, minHeight = 16
+    public var hasReverse = false, hasBinningMode = false, hasTemperature = false
+    public init() {}
+    public var hasGain: Bool { gainMin != nil && gainMax != nil }
+    public var hasFrameRate: Bool { frameRateMin != nil && frameRateMax != nil }
+    public var hasBlackLevel: Bool { blackMin != nil && blackMax != nil }
+    public var hasGamma: Bool { gammaMin != nil && gammaMax != nil }
+}
+
+/// The Chameleon settings other than the exposure time, which each exposure sets.
+public struct CameraSettings: Equatable, Sendable {
+    public var gain = 0.0                  // dB
+    public var pixelFormat = ""
+    public var frameRate = 0.0             // Hz; 0 leaves the rate to the exposure time (the camera's maximum)
+    public var blackLevel: Double?         // percent
+    public var gamma: Double?
+    public var reverseX = false, reverseY = false
+    public var binSum = false              // binning adds the pixels (Additive) instead of averaging them
+    public init() {}
+}
+
+/// A subframe, bin and region the camera accepts for a request: sizes and offsets rounded down to the camera's
+/// increments and kept on the sensor. Positions are in unbinned sensor pixels.
+public func alignedSubframe(_ s: Subframe, bin: Int, sensorWidth: Int, sensorHeight: Int, caps: ChameleonCaps) -> Subframe {
+    let b = max(1, bin)
+    let sw = sensorWidth / b, sh = sensorHeight / b                // binned sensor size
+    func floorTo(_ v: Int, _ inc: Int) -> Int { max(0, v / max(1, inc) * max(1, inc)) }
+    var w = floorTo(min(max(s.width / b, caps.minWidth), sw), caps.widthIncrement)
+    var h = floorTo(min(max(s.height / b, caps.minHeight), sh), caps.heightIncrement)
+    w = max(w, caps.widthIncrement); h = max(h, caps.heightIncrement)
+    let x = floorTo(min(max(0, s.x / b), sw - w), caps.xIncrement)
+    let y = floorTo(min(max(0, s.y / b), sh - h), caps.yIncrement)
+    return Subframe(x: x * b, y: y * b, width: w * b, height: h * b)
 }
 
 // MARK: - SDK
@@ -163,7 +270,7 @@ public enum AtikSDK {
                 _ = ArtemisDeviceName(Int32(i), &name)
                 _ = ArtemisDeviceSerial(Int32(i), &serial)
                 out.append(DeviceInfo(index: i, name: String(cString: name).trimmingCharacters(in: .whitespaces),
-                                      serial: String(cString: serial).trimmingCharacters(in: .whitespaces)))
+                                      serial: String(cString: serial).trimmingCharacters(in: .whitespaces), driver: .atik))
             }
             if !out.isEmpty || attempt == 6 { return out }
             Thread.sleep(forTimeInterval: 0.3)
@@ -189,7 +296,7 @@ public final class AtikSDKCamera: CameraBackend {
     private var expStart = Date(), expKind = FrameKind.light, expLength = 0.0
 
     public init(device: DeviceInfo) throws {
-        guard let h = ArtemisConnect(Int32(device.index)) else { throw AtikError("could not connect to \(device.name)") }
+        guard let h = ArtemisConnect(Int32(device.index)) else { throw CameraError("could not connect to \(device.name)") }
         handle = h
         var p = ARTEMISPROPERTIES()
         try check(ArtemisProperties(h, &p), "properties")
@@ -211,7 +318,7 @@ public final class AtikSDKCamera: CameraBackend {
     }
 
     func h() throws -> ArtemisHandle {
-        guard let h = handle else { throw AtikError("camera not connected") }
+        guard let h = handle else { throw CameraError("camera not connected") }
         return h
     }
 
@@ -317,10 +424,10 @@ public final class AtikSDKCamera: CameraBackend {
 
     public func finish() throws -> Frame {
         let h = try h()
-        if ArtemisImageFailed(h) != 0 { throw AtikError("the camera reports that the image failed") }
+        if ArtemisImageFailed(h) != 0 { throw CameraError("the camera reports that the image failed") }
         var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, ht: Int32 = 0, bx: Int32 = 0, by: Int32 = 0
         try check(ArtemisGetImageData(h, &x, &y, &w, &ht, &bx, &by), "image data")
-        guard let ptr = ArtemisImageBuffer(h), w > 0, ht > 0 else { throw AtikError("empty image buffer") }
+        guard let ptr = ArtemisImageBuffer(h), w > 0, ht > 0 else { throw CameraError("empty image buffer") }
         let n = Int(w) * Int(ht)
         let pixels = Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt16.self), count: n))
         var f = Frame(pixels: pixels, width: Int(w), height: Int(ht), x: Int(x), y: Int(y), binX: Int(bx), binY: Int(by))

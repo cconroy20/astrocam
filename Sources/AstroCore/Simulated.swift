@@ -1,6 +1,6 @@
 import Foundation
 
-// A stand-in for an Apx26 when no camera is attached (ATIK_SIM=1 or the "Simulated camera" entry). It draws one of
+// A stand-in for an Apx26 when no camera is attached (ASTRO_SIM=1 or the "Simulated camera" entry). It draws one of
 // several scenes (stars, galaxies, a backlit dot grid, a flat field, a capped dark) through a detector model: bias,
 // pixel-to-pixel gain variation, dark current with hot pixels, shot and read noise, a 50 000 e⁻ full well, cosmic
 // rays, and a cooler that relaxes to its setpoint.
@@ -66,7 +66,7 @@ public struct SimScene: Codable, Equatable, Sendable {
 public final class SimulatedCamera: CameraBackend {
     public private(set) var properties = CameraProperties(model: "Simulated Apx26", manufacturer: "Atik", serial: "SIM",
                                                           width: 6248, height: 4176, pixelX: 3.76, pixelY: 3.76,
-                                                          sdkVersion: AtikSDK.version)
+                                                          sdkVersion: AtikSDK.version, driver: .sim)
     private struct Star { var x: Double, y: Double, flux: Double }
     private enum GalaxyKind { case elliptical, spiral, barred, flocculent, disk }
     /// A galaxy: an exponential disk with a de Vaucouleurs bulge, or a pure de Vaucouleurs elliptical. Spirals
@@ -447,7 +447,7 @@ public final class SimulatedCamera: CameraBackend {
     }
 
     public func finish() throws -> Frame {
-        guard started != nil else { throw AtikError("no exposure to read") }
+        guard started != nil else { throw CameraError("no exposure to read") }
         started = nil
         stepTemperature()
         let s = sub ?? Subframe(x: 0, y: 0, width: properties.width, height: properties.height)
