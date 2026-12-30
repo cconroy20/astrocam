@@ -34,7 +34,7 @@ final class SmoothCache: @unchecked Sendable {
 
 /// A tab's saved settings. Each camera keeps its own, so two tabs never write to the same keys; a camera
 /// is known by its driver and serial number.
-struct Prefs {
+struct Prefs: Sendable {
     let prefix: String
     private let d = UserDefaults.standard
     init(_ key: String) { prefix = "cam." + key + "." }
