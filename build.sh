@@ -2,12 +2,21 @@
 # Builds Astrocam.app and Astrocam.dmg (Apple Silicon only, ad-hoc signed).
 #   ./build.sh            build/Astrocam.app and build/Astrocam.dmg
 #   ./build.sh install    the same, then copy the app to /Applications (or ~/Applications)
-# Needs Homebrew's aravis (brew install aravis pkg-config). Aravis, GLib and every other Homebrew library the app
-# loads are copied into the app, and so are the Atik and ZWO libraries, so the app needs nothing from Homebrew at run time.
+# Needs tools/build-deps.sh to have run: it builds Aravis, GLib and their libraries for macOS 14 into Vendor/deps
+# (the script runs here if Vendor/deps is missing). Those libraries are copied into the app, and so are the Atik and
+# ZWO libraries, so the app needs nothing from Homebrew at run time.
 set -e
 cd "${0:A:h}"
 export PATH=/opt/homebrew/bin:$PATH
 [[ $(uname -m) == arm64 ]] || { echo "Apple Silicon only"; exit 1; }
+DEPS=$PWD/Vendor/deps
+tools/build-deps.sh
+# SwiftPM finds Aravis through pkg-config files; its search path starts with PKG_CONFIG_PATH, so our build comes
+# before Homebrew's (SwiftPM ignores PKG_CONFIG_LIBDIR). A change of prefix since the last build needs a clean
+# build, because SwiftPM does not notice it.
+export PKG_CONFIG_PATH=$DEPS/lib/pkgconfig:$DEPS/sdk-pkgconfig
+if [[ "$(cat .build/deps-prefix 2>/dev/null)" != "$DEPS" ]]; then rm -rf .build; fi
+mkdir -p .build; echo "$DEPS" > .build/deps-prefix
 swift build -c release --arch arm64 --product Astrocam
 swift build -c release --arch arm64 --product astrocheck
 BINDIR="$(swift build -c release --arch arm64 --product Astrocam --show-bin-path)"
@@ -23,16 +32,17 @@ install_name_tool -delete_rpath "$PWD/Vendor/lib" "$EXE" 2>/dev/null || true
 # Walk the load commands of the program and of the Atik and ZWO libraries. Each dependency that is not part of macOS is copied
 # to Contents/Frameworks under its own file name, given the install name @rpath/NAME, and the load command that
 # named it is rewritten the same way. The walk repeats on each copy, so the whole tree arrives. Atik's libusb and
-# Homebrew's are both libusb-1.0.0.dylib with compatibility version 7.0.0; the app carries one copy, Homebrew's,
-# and the Atik and ZWO libraries load it through @rpath (ZWO's needs compatibility 5.0.0 or newer, and every libusb
-# symbol it imports is in Homebrew's copy).
+# the rebuilt one are both libusb-1.0.0.dylib with compatibility version 7.0.0; the app carries one copy, the rebuilt
+# one, and the Atik and ZWO libraries load it through @rpath (ZWO's needs compatibility 5.0.0 or newer, and every
+# libusb symbol it imports is in the rebuilt copy). The executable does not link ZWO's library; it opens it with
+# dlopen (Sources/CASI), so the library is copied here only to be there.
 cp Vendor/lib/libatikcameras.dylib Vendor/lib/libASICamera2.dylib "$FW/"
 typeset -A done_
 queue=("$EXE" "$FW/libatikcameras.dylib" "$FW/libASICamera2.dylib")
 resolve() {   # NAME-or-PATH -> real path of a library outside macOS
   local d=$1
   case $d in
-    @rpath/libusb-1.0.0.dylib) d=/opt/homebrew/opt/libusb/lib/libusb-1.0.0.dylib ;;
+    @rpath/libusb-1.0.0.dylib) d=$DEPS/lib/libusb-1.0.0.dylib ;;
     @rpath/*) [[ -f "Vendor/lib/${d#@rpath/}" ]] && d="Vendor/lib/${d#@rpath/}" || d="$FW/${d#@rpath/}" ;;
   esac
   print -r -- ${d:A}
@@ -55,7 +65,7 @@ while (( ${#queue} )); do
     queue+=("$FW/$name")
   done
 done
-# Homebrew libraries carry rpaths of their own; drop any that point into Homebrew or the build tree.
+# The libraries may carry rpaths of their own; drop any that point into Homebrew or the build tree.
 for f in "$EXE" "$FW"/*.dylib; do
   for rp in ${(f)"$(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}')"}; do
     case $rp in /opt/homebrew*|/Users/*|/usr/local*) install_name_tool -delete_rpath "$rp" "$f" ;; esac
@@ -74,9 +84,11 @@ if [[ ! -f build/AppIcon.icns || tools/make_icon.swift -nt build/AppIcon.icns ]]
 fi
 cp build/AppIcon.icns "$APP/Contents/Resources/"
 cp Vendor/ASICamera2-license.txt "$APP/Contents/Resources/"
-# The newest macOS version any bundled library was built for sets the minimum.
+# The newest macOS version any bundled library was built for sets the minimum. ZWO's library is built for macOS 15
+# but is loaded lazily, so it does not raise the minimum: on macOS 14 the app runs without ZWO cameras.
 MINOS=14.0
 for f in "$EXE" "$FW"/*.dylib; do
+  [[ ${f:t} == libASICamera2.dylib ]] && continue
   m=$(vtool -show-build "$f" | awk '/minos/{print $2}' | head -1)
   [[ -n $m ]] && [[ $(printf '%s\n%s\n' "$MINOS" "$m" | sort -V | tail -1) == "$m" ]] && MINOS=$m
 done
@@ -112,6 +124,11 @@ for f in "$EXE" "$FW"/*.dylib; do
   if otool -L "$f" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|/Users/|/Cellar/' >/dev/null; then
     echo "outside reference in $f:"; otool -L "$f" | grep -E '/opt/homebrew|/usr/local|/Users/|/Cellar/'; bad=1
   fi
+done
+for f in "$EXE" "$FW"/*.dylib; do
+  [[ ${f:t} == libASICamera2.dylib ]] && continue
+  m=$(vtool -show-build "$f" | awk '/minos/{print $2}' | head -1)
+  [[ $(printf '%s\n%s\n' 14.0 "$m" | sort -V | tail -1) == 14.0 ]] || { echo "${f:t} needs macOS $m"; bad=1; }
 done
 (( bad == 0 )) || exit 1
 echo "$(ls "$FW" | wc -l | tr -d ' ') libraries in the app; none loads from outside it"
