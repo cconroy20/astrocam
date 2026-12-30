@@ -97,8 +97,19 @@ public final class SimulatedCamera: CameraBackend {
     private var started: Date?, length = 0.0, kind = FrameKind.light, bin = 1, sub: Subframe?
     private var aborted = false
     private let fullWell = 50_000.0
+    private let canceled = CancelFlag()
+    /// Test hooks: ASTRO_SIM_OPEN seconds of connect time, ASTRO_SIM_SLOW seconds of exposure and download that
+    /// only cancel() or abort() can cut short. Both are unset in normal use.
+    public static let openDelay = Double(ProcessInfo.processInfo.environment["ASTRO_SIM_OPEN"] ?? "") ?? 0
+    private let slowSeconds = Double(ProcessInfo.processInfo.environment["ASTRO_SIM_SLOW"] ?? "") ?? 0
+
+    public func cancel() { canceled.set() }
+
+    /// Waits as a camera would while connecting; a cancel() ends the wait. Returns false when canceled.
+    public func simulateOpen() -> Bool { Self.openDelay <= 0 || canceled.sleep(Self.openDelay) }
 
     public init() {
+        Self.openLock.lock(); Self.opened += 1; Self.openLock.unlock()
         var r = FastRandom(s: 12345)
         let w = Double(properties.width), h = Double(properties.height)
         for _ in 0..<1200 {
@@ -134,7 +145,17 @@ public final class SimulatedCamera: CameraBackend {
         }
     }
 
-    public func close() {}
+    /// Simulated cameras opened and not yet closed; the scripted shutdown checks read it.
+    public static var openCount: Int { openLock.lock(); defer { openLock.unlock() }; return opened }
+    private static let openLock = NSLock()
+    nonisolated(unsafe) private static var opened = 0
+    private var counted = true
+
+    public func close() {
+        guard counted else { return }
+        counted = false
+        Self.openLock.lock(); Self.opened -= 1; Self.openLock.unlock()
+    }
 
     private func stepTemperature() {
         let now = Date(), dt = now.timeIntervalSince(lastTempTime)
@@ -146,7 +167,7 @@ public final class SimulatedCamera: CameraBackend {
     public func cooling() throws -> CoolingInfo {
         stepTemperature()
         let power = target.map { Swift.min(1, Swift.max(0, (20 - $0) / 45 + 0.1 * (temp - $0))) }
-        return CoolingInfo(temperature: (temp * 100).rounded() / 100, on: target != nil, warming: false, power: power ?? 0, canSetpoint: true)
+        return CoolingInfo(temperature: (temp * 100).rounded() / 100, on: target != nil, warming: false, power: power ?? 0, canSetpoint: true, setpoint: target)
     }
     public func setCooling(_ celsius: Double) throws { stepTemperature(); target = celsius }
     public func warmUp() throws { stepTemperature(); target = nil }
@@ -157,6 +178,7 @@ public final class SimulatedCamera: CameraBackend {
     public func setReadoutSpeed(_ s: ReadoutSpeed) throws { speed = s }
 
     public func begin(exposure: Double, kind: FrameKind, bin: Int, subframe: Subframe?) throws {
+        canceled.clear()
         started = Date(); length = exposure; self.kind = kind; self.bin = bin; sub = subframe; aborted = false
     }
 
@@ -448,6 +470,7 @@ public final class SimulatedCamera: CameraBackend {
 
     public func finish() throws -> Frame {
         guard started != nil else { throw CameraError("no exposure to read") }
+        if slowSeconds > 0, !canceled.sleep(slowSeconds) { started = nil; throw CameraError("canceled") }
         started = nil
         stepTemperature()
         let s = sub ?? Subframe(x: 0, y: 0, width: properties.width, height: properties.height)

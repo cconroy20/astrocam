@@ -235,7 +235,7 @@ public enum Render {
                     DispatchQueue.concurrentPerform(iterations: height) { y in
                         for i in (y * width)..<((y + 1) * width) {
                             let j = Swift.min(Swift.max(((pp[i] - b) * k).rounded(), 0), top)
-                            op[i] = tp[Int(j)]
+                            op[i] = tp[j.isFinite ? Int(j) : 0]
                         }
                     }
                 }

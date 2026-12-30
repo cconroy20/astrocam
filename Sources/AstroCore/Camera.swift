@@ -61,6 +61,8 @@ public struct CoolingInfo: Sendable {
     public var on = false, warming = false
     public var power: Double?            // fraction of maximum
     public var canSetpoint = false
+    /// The target the camera holds (after clamping and rounding), when the cooler is on and the backend knows it.
+    public var setpoint: Double?
     public var flags = 0, level = 0, minLevel = 0, maxLevel = 0   // raw ArtemisCoolingInfo values
     public var canSetPower: Bool { flags & 0x08 != 0 }
 }
@@ -197,9 +199,34 @@ public protocol CameraBackend: AnyObject {
     /// The next frame of a live stream, or nil when none arrived within `timeout` seconds.
     func nextFrame(timeout: Double) throws -> Frame?
     func stopLive()
+    /// Thread-safe. May be called from any thread while another call on this camera is running on its queue.
+    /// Makes blocking waits inside begin/poll/finish/nextFrame return promptly (throwing CameraError("canceled")
+    /// or returning nil/idle), and is cleared by the next begin or startLive.
+    func cancel()
+}
+
+/// A thread-safe flag for `CameraBackend.cancel()`: a backend sets it from `cancel()`, checks it in its wait
+/// loops, and clears it at the start of `begin` and `startLive`.
+public final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    public init() {}
+    public var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    public func set() { lock.lock(); value = true; lock.unlock() }
+    public func clear() { lock.lock(); value = false; lock.unlock() }
+    /// Sleeps up to `seconds` in short steps; returns false as soon as the flag is set.
+    public func sleep(_ seconds: Double) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if isSet { return false }
+            Thread.sleep(forTimeInterval: Swift.min(0.02, Swift.max(0, end.timeIntervalSinceNow)))
+        }
+        return !isSet
+    }
 }
 
 public extension CameraBackend {
+    func cancel() {}
     func settings() throws -> CameraSettings? { nil }
     func apply(_ s: CameraSettings) throws -> CameraSettings { throw CameraError("this camera has no such settings") }
     func setLiveExposure(_ seconds: Double) throws -> Double { seconds }
@@ -298,9 +325,25 @@ public final class AtikSDKCamera: CameraBackend {
     var cameraFlags = 0, ccdFlags = 0
     var hotPixelRemoval = false, preview = false      // the SDK has no getter for these; the app sets both at connect
     private var expStart = Date(), expKind = FrameKind.light, expLength = 0.0
+    private let canceled = CancelFlag()
+
+    public func cancel() { canceled.set() }
 
     public init(device: DeviceInfo) throws {
-        guard let h = ArtemisConnect(Int32(device.index)) else { throw CameraError("could not connect to \(device.name)") }
+        // The index comes from a scan and can have shifted since: find this camera's serial in the SDK's list now.
+        var index = device.index
+        if !device.serial.isEmpty {
+            _ = ArtemisRefreshDevicesCount()
+            var found: Int?
+            for i in 0..<Int(ArtemisDeviceCount()) where ArtemisDevicePresent(Int32(i)) != 0 && ArtemisDeviceIsCamera(Int32(i)) != 0 {
+                var sn = [CChar](repeating: 0, count: 128)
+                _ = ArtemisDeviceSerial(Int32(i), &sn)
+                if String(cString: sn).trimmingCharacters(in: .whitespaces) == device.serial { found = i; break }
+            }
+            guard let f = found else { throw CameraError("\(device.name) \(device.serial) is not in the SDK's list of cameras. Plug it in again.") }
+            index = f
+        }
+        guard let h = ArtemisConnect(Int32(index)) else { throw CameraError("could not connect to \(device.name)") }
         handle = h
         var p = ARTEMISPROPERTIES()
         try check(ArtemisProperties(h, &p), "properties")
@@ -310,6 +353,11 @@ public final class AtikSDKCamera: CameraBackend {
                                       width: Int(p.nPixelsX), height: Int(p.nPixelsY),
                                       pixelX: Double(p.PixelMicronsX), pixelY: Double(p.PixelMicronsY),
                                       sdkVersion: AtikSDK.version)
+        let want = device.serial
+        if !want.isEmpty, !sn.isEmpty, sn != want, !sn.contains(want), !want.contains(sn) {
+            _ = ArtemisDisconnect(h); handle = nil
+            throw CameraError("Connected to a camera with serial \(sn), but this tab is for serial \(want). It was closed again.")
+        }
         cameraFlags = Int(p.cameraflags); ccdFlags = Int(p.ccdflags)
         _ = ArtemisSetPreview(h, false)
         _ = ArtemisHotPixelAutoRemoval(h, false)
@@ -336,6 +384,7 @@ public final class AtikSDKCamera: CameraBackend {
         try check(ArtemisCoolingInfo(h, &flags, &level, &lo, &hi, &sp), "cooling info")
         return CoolingInfo(temperature: Double(t) / 100, on: flags & 0x40 != 0, warming: flags & 0x20 != 0,
                            power: hi > 0 ? Double(level) / Double(hi) : nil, canSetpoint: flags & 0x10 != 0,
+                           setpoint: flags & 0x40 != 0 && flags & 0x20 == 0 && sp != 0 ? Double(sp) / 100 : setpoint,
                            flags: Int(flags), level: Int(level), minLevel: Int(lo), maxLevel: Int(hi))
     }
 
@@ -396,8 +445,14 @@ public final class AtikSDKCamera: CameraBackend {
 
     public func begin(exposure: Double, kind: FrameKind, bin: Int, subframe: Subframe?) throws {
         let h = try h()
+        canceled.clear()
         var waited = 0
-        while ArtemisCameraState(h) != 0 && waited < 300 { Thread.sleep(forTimeInterval: 0.05); waited += 1 }
+        while ArtemisCameraState(h) != 0 && waited < 300 {
+            if canceled.isSet { throw CameraError("canceled") }
+            Thread.sleep(forTimeInterval: 0.05); waited += 1
+        }
+        if canceled.isSet { throw CameraError("canceled") }
+        if ArtemisCameraState(h) != 0 { throw CameraError("the camera is still busy with the last exposure after 15 s. Stop, wait a moment and try again, or unplug and replug it") }
         try check(ArtemisBin(h, Int32(bin), Int32(bin)), "binning")
         let s = subframe ?? Subframe(x: 0, y: 0, width: properties.width, height: properties.height)
         try check(ArtemisSubframe(h, Int32(s.x), Int32(s.y), Int32(s.width), Int32(s.height)), "subframe")
