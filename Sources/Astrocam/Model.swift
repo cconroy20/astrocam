@@ -1314,6 +1314,7 @@ final class CameraModel: ObservableObject {
 
     func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false) {
         guard let f = f ?? rawFrame else { return }
+        if !auto { NSApp.keyWindow?.makeFirstResponder(nil) }     // end typing, so the name shows what is used
         if auto {
             guard !autosaveBroken else { return }
             if autosaveInFlight >= Self.maxAutosaves { autosaveSkipped += 1; return }

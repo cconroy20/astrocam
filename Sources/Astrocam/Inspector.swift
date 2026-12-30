@@ -33,7 +33,7 @@ struct BackgroundPanel: View {
                 HStack(spacing: 6) {
                     Text("Box").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
                     NumberField(title: "box", value: Binding(get: { model.bgBox }, set: { model.bgBox = min(max($0, 16), 2048) }),
-                                width: 52, format: .number.precision(.fractionLength(0)).grouping(.never))
+                                width: 52, format: .number.precision(.fractionLength(0)).grouping(.never), live: false)
                     Text("px").foregroundStyle(.secondary)
                     if model.bgModel == .mesh {
                         Text("Filter").foregroundStyle(.secondary).padding(.leading, 8)
@@ -253,7 +253,7 @@ struct StarPanel: View {
                     Text("Aperture").foregroundStyle(.secondary).frame(width: 62, alignment: .leading)
                     NumberField(title: "aperture", value: Binding(get: { model.apertureRadius },
                                 set: { model.setAperture($0) }), width: 46,
-                                format: .number.precision(.fractionLength(0...1)).grouping(.never))
+                                format: .number.precision(.fractionLength(0...1)).grouping(.never), live: false)
                     Text("px").foregroundStyle(.secondary)
                 }
                 .font(.system(size: 13.5))
@@ -262,11 +262,11 @@ struct StarPanel: View {
                     Text("Annulus").foregroundStyle(.secondary).frame(width: 62, alignment: .leading)
                     NumberField(title: "sky inner", value: Binding(get: { model.skyInner },
                                 set: { model.setSkyInner($0) }), width: 46,
-                                format: .number.precision(.fractionLength(0...1)).grouping(.never))
+                                format: .number.precision(.fractionLength(0...1)).grouping(.never), live: false)
                     Text("to").foregroundStyle(.secondary)
                     NumberField(title: "sky outer", value: Binding(get: { model.skyOuter },
                                 set: { model.setSkyOuter($0) }), width: 46,
-                                format: .number.precision(.fractionLength(0...1)).grouping(.never))
+                                format: .number.precision(.fractionLength(0...1)).grouping(.never), live: false)
                     Text("px").foregroundStyle(.secondary)
                 }
                 .font(.system(size: 13.5))

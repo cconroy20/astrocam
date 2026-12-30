@@ -195,7 +195,7 @@ struct ExposurePanel: View {
                 } else {
                     HStack(spacing: 6) {
                         Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                        NumberField(title: "s", value: model.shownExposure, width: 76, minimum: model.minExposure)
+                        NumberField(title: "s", value: model.shownExposure, width: 76, minimum: model.minExposure, live: false)
                         Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
                     }
                     .help(model.frameType == .bias ? "A bias uses the camera's shortest exposure" : "Exposure time in seconds")
@@ -365,12 +365,12 @@ struct SavingPanel: View {
                 .help("Save into a subfolder named for the date of the evening the night began")
             HStack(spacing: 6) {
                 Text("Prefix").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
-                TextField("", text: $model.prefix).textFieldStyle(.roundedBorder)
-            }.font(.system(size: 13.5)).help("Text at the start of each file name")
+                DraftText(title: "", value: $model.prefix)
+            }.font(.system(size: 13.5)).help("Text at the start of each file name. Press Return or click away to set it.")
             HStack(spacing: 6) {
                 Text("Object").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
-                TextField("", text: $model.object).textFieldStyle(.roundedBorder)
-            }.font(.system(size: 13.5)).help("Object name for lights: goes in the file name and the OBJECT keyword. Darks, biases and flats are named for their type.")
+                DraftText(title: "", value: $model.object)
+            }.font(.system(size: 13.5)).help("Object name for lights: goes in the file name and the OBJECT keyword. Darks, biases and flats are named for their type. Press Return or click away to set it.")
             HStack(spacing: 6) {
                 Text("Scope").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
                 DraftText(title: "", value: $model.telescope)
@@ -501,7 +501,7 @@ struct ChameleonExposure: View {
             HStack(spacing: 6) {
                 Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
                 NumberField(title: unit, value: Binding(get: { model.shownExposure.wrappedValue / scale }, set: { model.shownExposure.wrappedValue = min(max($0 * scale, model.minExposure), model.maxExposure) }),
-                            width: 76, format: .number.precision(.fractionLength(0...4)).grouping(.never))
+                            width: 76, format: .number.precision(.fractionLength(0...4)).grouping(.never), live: false)
                 Segmented(selection: $unit, options: [("µs", "µs"), ("ms", "ms"), ("s", "s")])
             }
             .help("Exposure time. The camera's range is \(String(format: "%g µs to %g s", model.minExposure * 1e6, model.maxExposure)).")
@@ -523,7 +523,7 @@ struct ChameleonGainPanel: View {
                 HStack(spacing: 6) {
                     Text("Gain").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
                     NumberField(title: "dB", value: Binding(get: { model.cham.gain }, set: { v in model.setChameleon { $0.gain = min(max(v, lo), hi) } }),
-                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never))
+                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never), live: false)
                     Text("dB").foregroundStyle(.secondary)
                     Text(String(format: "%.0f–%.0f", lo, hi)).foregroundStyle(.tertiary)
                 }.font(.system(size: 13.5))
@@ -534,7 +534,7 @@ struct ChameleonGainPanel: View {
                 HStack(spacing: 6) {
                     Text("Black").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
                     NumberField(title: "%", value: Binding(get: { b }, set: { v in model.setChameleon { $0.blackLevel = min(max(v, lo), hi) } }),
-                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never))
+                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never), live: false)
                     Text("%").foregroundStyle(.secondary)
                     Text(String(format: "%.0f–%.1f", lo, hi)).foregroundStyle(.tertiary)
                 }.font(.system(size: 13.5))
@@ -559,7 +559,7 @@ struct ChameleonOptionsPanel: View {
                 HStack(spacing: 6) {
                     Text("Rate limit").foregroundStyle(.secondary)
                     NumberField(title: "Hz", value: Binding(get: { model.cham.frameRate }, set: { v in model.setChameleon { $0.frameRate = v <= 0 ? 0 : min(max(v, lo), hi) } }),
-                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never))
+                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never), live: false)
                     Text("Hz  (0 = none)").foregroundStyle(.secondary)
                 }.font(.system(size: 13.5))
                 .help("Limit the frame rate. With no limit the rate follows the exposure time and the USB link, up to \(String(format: "%.1f", hi)) Hz.")
@@ -602,7 +602,7 @@ struct ZWOOptionsPanel: View {
                 if let lo = caps.bandwidthMin, let hi = caps.bandwidthMax {
                     HStack(spacing: 6) {
                         Text("USB bandwidth").foregroundStyle(.secondary)
-                        IntField(title: "%", value: Binding(get: { z.bandwidth }, set: { model.setAdvanced(.zwoBandwidth($0), "USB bandwidth \(min(max($0, lo), hi))%") }), width: 50)
+                        IntField(title: "%", value: Binding(get: { z.bandwidth }, set: { let v = min(max($0, lo), hi); model.setAdvanced(.zwoBandwidth(v), "USB bandwidth \(v)%") }), width: 50, live: false)
                         Text("% (\(lo)–\(hi))").foregroundStyle(.tertiary)
                     }.font(.system(size: 13.5))
                     .help("The share of the USB link the camera may use. Lower it when two cameras share a hub or frames drop.")

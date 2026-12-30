@@ -164,21 +164,32 @@ struct Readout: View {
     }
 }
 
-/// A number field with a fixed width. The value updates as the user types: a SwiftUI number field only commits
-/// on Return or loss of focus, so a time typed just before clicking Expose was silently ignored.
+/// A number field with a fixed width. By default the value updates as the user types, which suits a value the
+/// app only reads when a button is pressed. With `live: false` the field keeps a local draft and commits on
+/// Return or when focus leaves, for a value that reaches the camera or starts a long computation at once: a
+/// half-typed 8 on the way to 80 must not be sent. Expose and Save end any typing first, so a draft is never lost.
 struct NumberField: View {
     let title: String
     @Binding var value: Double
     var width: CGFloat = 64
     var format: FloatingPointFormatStyle<Double> = .number.precision(.fractionLength(0...6)).grouping(.never)
-    /// Values below this are raised to it. The text being typed is left alone and shows the minimum once
-    /// the field loses focus or Return is pressed.
+    /// Values below this are raised to it. With a live field the text being typed is left alone and shows the
+    /// minimum once the field loses focus or Return is pressed.
     var minimum: Double? = nil
+    var live = true
     @State private var text = ""
     @FocusState private var focused: Bool
 
     private func parse(_ t: String) -> Double? {
         Double(t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
+    }
+
+    private func commit() {
+        if var v = parse(text) {
+            if let m = minimum { v = max(v, m) }
+            if v != value { value = v }
+        }
+        text = value.formatted(format)
     }
 
     var body: some View {
@@ -190,30 +201,36 @@ struct NumberField: View {
             .font(.system(size: 13.5).monospacedDigit())
             .onAppear { text = value.formatted(format) }
             .onChange(of: text) { _, t in
-                if var v = parse(t) {
-                    if let m = minimum { v = max(v, m) }
-                    if v != value { value = v }
-                }
+                guard live, var v = parse(t) else { return }
+                if let m = minimum { v = max(v, m) }
+                if v != value { value = v }
             }
             .onChange(of: value) { _, v in
                 // Show a value set elsewhere (a quick button, the histogram), but leave text being typed alone,
                 // including text below the minimum.
+                if !live { if !focused { text = v.formatted(format) }; return }
                 let t = parse(text)
                 let raisedWhileTyping = focused && minimum != nil && t != nil && t! < minimum! && v == minimum!
                 if t != v && !raisedWhileTyping { text = v.formatted(format) }
             }
-            .onChange(of: focused) { _, f in if !f { text = value.formatted(format) } }
-            .onSubmit { text = value.formatted(format) }
+            .onChange(of: focused) { _, f in if !f { commit() } }
+            .onSubmit { commit() }
     }
 }
 
-/// The integer version of `NumberField`, with the same live update.
+/// The integer version of `NumberField`, with the same `live` choice.
 struct IntField: View {
     let title: String
     @Binding var value: Int
     var width: CGFloat = 56
+    var live = true
     @State private var text = ""
     @FocusState private var focused: Bool
+
+    private func commit() {
+        if let v = Int(text.trimmingCharacters(in: .whitespaces)), v != value { value = v }
+        text = String(value)
+    }
 
     var body: some View {
         TextField(title, text: $text)
@@ -223,10 +240,10 @@ struct IntField: View {
             .frame(width: width)
             .font(.system(size: 13.5).monospacedDigit())
             .onAppear { text = String(value) }
-            .onChange(of: text) { _, t in if let v = Int(t.trimmingCharacters(in: .whitespaces)), v != value { value = v } }
-            .onChange(of: value) { _, v in if Int(text) != v { text = String(v) } }
-            .onChange(of: focused) { _, f in if !f { text = String(value) } }
-            .onSubmit { text = String(value) }
+            .onChange(of: text) { _, t in if live, let v = Int(t.trimmingCharacters(in: .whitespaces)), v != value { value = v } }
+            .onChange(of: value) { _, v in if Int(text) != v && (live || !focused) { text = String(v) } }
+            .onChange(of: focused) { _, f in if !f { commit() } }
+            .onSubmit { commit() }
     }
 }
 
