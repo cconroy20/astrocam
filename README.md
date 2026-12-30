@@ -2,7 +2,7 @@
 
 A native macOS app for running Atik, ZWO ASI and FLIR/Teledyne Chameleon3 cameras. Each connected camera gets its own tab. The app finds cameras by itself, takes single frames or live streams, shows each frame with statistics and source measurement, and writes FITS and PNG files. It is written in Swift and SwiftUI. The camera layer calls Atik's own C library for Atik cameras, ZWO's ASI Camera SDK for ZWO cameras and Aravis (an open GenICam library) for the Chameleon.
 
-Checked on hardware: a Chameleon3 CM3-U3-31S4M (monochrome, 2048 × 1536, Sony IMX265, USB3 Vision) on a SuperSpeed link, 2026-12-30. A ZWO ASI6200MM Pro (Sony IMX455, mono, 9576 × 6388, 3.76 µm, USB3, cooled) was checked on 2026-12-30 with SDK 1.41. The Atik path (the Apx26 of the earlier Atik Camera app, which this app grew from) has been built and run through the simulator only. No Atik camera was attached during this work.
+The app was checked on hardware on 2026-12-30 with three cameras. The first is a Chameleon3 CM3-U3-31S4M (monochrome, 2048 × 1536, Sony IMX265, USB3 Vision) on a SuperSpeed link. The second is a ZWO ASI6200MM Pro (Sony IMX455, mono, 9576 × 6388, 3.76 µm, USB3, cooled) with SDK 1.41. The third is the Atik Apx26 of the earlier Atik Camera app, which this app grew from. The Atik and the Chameleon ran in two tabs at once, and so did the ZWO and the Chameleon.
 
 ## Install for collaborators
 
@@ -26,7 +26,7 @@ The build script builds the release binaries, assembles the app by hand, and cop
 
 `astrocheck` is a command-line smoke test built alongside the app:
 
-    .build/release/astrocheck                    # Atik SDK and Aravis versions; the cameras found
+    .build/release/astrocheck                    # Atik SDK, Aravis and ZWO SDK versions; the cameras found
     .build/release/astrocheck info [N]           # camera N (from the list): its settings and limits
     .build/release/astrocheck expose 0.02 a.fits # one 20 ms frame with min, max and mean; FITS copy
     .build/release/astrocheck exptest 0.001 0.005 0.02   # checks that the exposure read back matches the request
@@ -40,7 +40,7 @@ Set `ASTRO_CAMERA=N` to pick a camera other than the first. `ASTRO_SUB=x,y,w,h` 
 
 ## Cameras and tabs
 
-At launch the app asks both libraries for cameras on USB and opens a tab for each, up to four. It scans again every 2 seconds. A new camera gets a tab when plugged in. A scan skips a library while one of its cameras is connecting or exposing, so a scan never disturbs a running exposure. A camera that is unplugged leaves its tab in place with a hollow status dot. The tab reconnects when the same camera, known by its serial number, is plugged in again. Closing a tab (the × on it, or ⌘W) releases only that camera and the tab does not reopen until the camera is unplugged and plugged in again. The + button opens another camera that is present but has no tab, or the simulator. With no camera present the window offers the simulator.
+At launch the app asks the three libraries for cameras on USB and opens a tab for each, up to four. It scans again every 2 seconds. A new camera gets a tab when plugged in. A scan skips a library while one of its cameras is connecting or exposing, so a scan never disturbs a running exposure. A camera that is unplugged leaves its tab in place with a hollow status dot. The tab reconnects when the same camera, known by its serial number, is plugged in again. Closing a tab (the × on it, or ⌘W) releases only that camera and the tab does not reopen until the camera is unplugged and plugged in again. The + button opens another camera that is present but has no tab, or the simulator. With no camera present the window offers the simulator.
 
 Each tab has its own camera, queues, exposure, gain, display settings, zoom, subframe, loop, save folder and frame counter. Settings are saved per camera, by driver and serial number. Tabs run at the same time. A tab title gives the model and the end of the serial number. The dot shows idle, exposing or streaming, error, or disconnected. Menu commands and shortcuts (⌘↩ expose, ⌘L loop, ⌘. stop, ⌘S save, ⌘0 fit) act on the tab in front. ⇧⌘] and ⇧⌘[ move between tabs.
 
@@ -66,7 +66,7 @@ The image fills the middle. Scrolling (wheel or trackpad) or a pinch zooms about
 
 The right column shows the display levels and the background, then the frame stats, box and source panels once there is something to show:
 
-- Display levels: a histogram with the black and white levels as orange lines. Dragging a line moves that level; dragging past either end of the plot reaches beyond the plotted range, faster the farther out the pointer goes. A level set by hand switches the display to manual levels and to Fixed. Switching back to Adapt restores the last automatic range.
+- Display levels: a histogram with the black and white levels as orange lines. During a run, Adapt moves the levels 20% of the way toward each new frame's own levels, so noise does not make the display flicker; a large change, such as a new exposure time, is taken at once. The plotted range holds still until a level leaves it or the levels shrink to a small part of it. Dragging a line moves that level; dragging past either end of the plot reaches beyond the plotted range, faster the farther out the pointer goes. A level set by hand switches the display to manual levels and to Fixed. Switching back to Adapt restores the last automatic range.
 - Background: removes the sky background from the display, the statistics and the measurements; files keep the raw data. Uniform takes a constant, Plane a tilted plane, Quad a quadratic surface, and Mesh follows the sky box by box (as SExtractor does), interpolated between box centers. The sky keeps its median level, so the corrected frame stays in the camera's units. The corrected frame and the model are real numbers, not whole counts. The display, the pixel readout and source measurements use the real values. The statistics count the values rounded to whole ADU. The estimate works in two passes. A first mesh from sigma-clipped boxes finds the sources: 8 × 8 pixel blocks whose median stands well above it, by itself or averaged with its neighbors (which catches faint extended light), are masked with a one-block margin. Block medians ignore hot pixels and cosmic rays. The boxes are then measured again without the masked pixels, each giving a sigma-clipped mode. Boxes mostly covered by sources, or standing well above their neighbors, are rejected. The fits reject boxes more than 2.5σ from the surface and refit until none are left, and the mesh fills rejected boxes from their neighbors and median-filters the grid. The panel reports the sky level and noise, the range of the background across the frame, the fraction masked and the boxes used. Show Model displays the background itself. The box size (256 pixels to start) should be larger than the largest sources. When too few boxes are clear for Plane or Quad, the fit falls back to a plane or a flat level; the panel reports the fallback. The removal runs off the main thread; a spinner in the status bar marks a removal in progress.
 - Frame stats: size, subframe origin, and the frame's minimum, maximum, mean, median, standard deviation and saturated-pixel count.
 - Box: a Shift-drag on the image draws a box. The panel gives the statistics inside the box. Clear removes the box.
@@ -88,9 +88,11 @@ File > Open FITS (⌘O) shows a saved frame: any 2-D FITS image with BITPIX 8, 1
 ## Chameleon notes
 
 - The camera is read through Aravis 0.8, restricted to USB3 Vision. GigE Vision discovery is off, so macOS does not ask for local-network access.
-- The exposure range is 11 µs to 32 s with the frame-rate limit off. Frame rates follow the exposure time and the USB link: 55 frames/s in Mono8 and about 31 frames/s in Mono16 (the link carries 177 MB/s). Mono12p and Mono12Packed need three quarters of the Mono16 bandwidth.
+- The exposure range is 11 µs to 32 s with the frame-rate limit off. Frame rates follow the exposure time and the USB link: 55 frames/s in Mono8 and about 31 frames/s in Mono16 (the link carries 177 MB/s). Mono12p and Mono12Packed need 75% of the Mono16 bandwidth.
 - Counts are kept as the camera sends them. Mono8 runs from 0 to 255 and Mono12p and Mono12Packed from 0 to 4095. Mono16 holds the 12-bit data shifted up four bits, so full scale is 65520. The frame and the FITS header record the bit depth (BITDEPTH), the converter depth (ADCBITS) and the format (PIXFMT). The saturation count uses 99.2% of the format's full scale.
-- The sensor keeps exposing between acquisitions, and a new exposure time or gain reaches the frame after the one in progress. Early frames carried the previous request's exposure: a 12 s request arrived after 8 s. A single exposure therefore drops the first frame when a setting has changed. A change from a long exposure to a short one waits for the exposure under way to end.
+- Running free, the sensor exposes all the time. A new exposure time or gain then reaches only the frame after the one in progress. Expose therefore uses the camera's software trigger. The acquisition stays open between exposures. Each exposure starts on the trigger with the settings held at that moment. A run of exposures that switched between 2 s, 1 s, 2 ms and 0.5 ms returned each frame at its own time, with no frame dropped.
+- The camera attaches its exposure time and gain to each frame (GenICam chunk data). The app drops a frame whose values do not match the request. The EXPTIME card is the camera's own figure.
+- Loop runs the sensor free, for the full frame rate. A frame taken before a change of exposure or gain is dropped by the same check. A change from a long exposure (over 0.25 s) to a shorter one restarts the sensor, so the loop does not wait for the long exposure to end.
 - The camera's gamma curve is off, which keeps the response linear.
 - The pixel size comes from the camera when it reports one and is 3.45 µm otherwise.
 
@@ -115,9 +117,11 @@ For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` dr
 
 ## Known limits
 
-- Two cameras at once has been run with two simulator tabs and with a Chameleon and a simulator tab. Two real cameras were not tried. Aravis opens each USB3 Vision camera as its own device, and the app gives each camera its own queue. The Atik SDK keeps a global device list, and its behavior with two cameras open is not known. The scan skips a library while one of its cameras is exposing, so a second camera of the same kind plugged in during a run appears after the run stops.
+- Two cameras of different makes run at once: an Atik with a Chameleon, and a ZWO with a Chameleon. Two cameras of the same make were not tried. Aravis opens each USB3 Vision camera as its own device, and the app gives each camera its own queue. The Atik SDK keeps a global device list, and its behavior with two Atik cameras open is not known. The scan skips a library while one of its cameras is exposing, so a second camera of the same make plugged in during a run appears after the run stops.
+- Unplugging and replugging a camera while the app runs was not tried.
 - The ZWO path was run with one camera. Two ZWO cameras, and hot-plugging one while another is open, were not tried. The SDK's camera index can change when the list changes, which the app handles by matching serial numbers when it opens a camera.
-- The Atik path was not run on hardware here.
+- The Atik camera was run open to room light, which saturates the whole sensor. A frame of a real scene through the Atik has not been checked in this app.
 - The Chameleon's hardware triggers, user sets and color formats are not supported. Only the monochrome formats are converted.
 - Background removal treats 65535 as saturated, so on 8-bit and 12-bit frames it does not keep saturated pixels at full scale.
-- The app is not signed. The libraries in the bundle are built for a recent macOS, so older systems may refuse to open it.
+- The app is not signed, so the first launch needs the steps under Install for collaborators.
+- The app has not been run on macOS 14 or 15. The minimum versions in the binaries say it should run on 14, and ZWO cameras should need 15 at most.
