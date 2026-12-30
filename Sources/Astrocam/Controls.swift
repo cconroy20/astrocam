@@ -21,6 +21,7 @@ struct ControlColumn: View {
                     if let k = model.chamCaps { ChameleonGainPanel(model: model, caps: k) }
                     if model.caps?.hasAdvanced ?? true { OptionsPanel(model: model) }
                     if let k = model.chamCaps { ChameleonOptionsPanel(model: model, caps: k) }
+                    if let k = model.caps?.zwo { ZWOOptionsPanel(model: model, caps: k) }
                     ExposurePanel(model: model)
                 }
                 SavingPanel(model: model)
@@ -89,16 +90,22 @@ struct CameraPanel: View {
                 Text(p.model).font(.system(size: 16.5, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.text)
                     .help(model.driver == .aravis
                           ? String(format: "%@ %@, %.2f µm pixels, Aravis %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
+                          : model.driver == .zwo
+                          ? String(format: "%@ %@, %.2f µm pixels, ZWO ASI SDK %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
                           : String(format: "%@ %@, %.2f µm pixels, Atik SDK %d", p.manufacturer, p.model, p.pixelX, p.sdkVersion))
                 Readout("Sensor", "\(p.width) × \(p.height)")
-                if model.driver == .aravis {
+                if model.driver == .aravis || model.driver == .zwo {
                     Readout("Link", p.linkSpeed.isEmpty ? "not reported" : p.linkSpeed, tint: p.superSpeed ? nil : Theme.warn)
-                        .help("USB link speed the camera reports. A Chameleon needs SuperSpeed (USB 3) for its full frame rate.")
+                        .help("USB link speed the camera reports. The camera needs SuperSpeed (USB 3) for its full frame rate.")
                     if !p.superSpeed {
                         Text("Not SuperSpeed: use a USB 3 cable and port. The frame rate is a fraction of the camera's maximum.")
                             .font(.system(size: 12.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
                     }
-                    Readout("Bit depth", model.cham.pixelFormat.isEmpty ? "–" : "\(model.cham.pixelFormat), \(p.adcBits)-bit sensor")
+                    if model.driver == .aravis {
+                        Readout("Bit depth", model.cham.pixelFormat.isEmpty ? "–" : "\(model.cham.pixelFormat), \(p.adcBits)-bit sensor")
+                    } else {
+                        Readout("Bit depth", "RAW16, \(p.adcBits)-bit sensor")
+                    }
                 }
                 Button("Disconnect") { model.disconnect() }.buttonStyle(ChipStyle()).disabled(model.running)
                     .help("Release the camera so other programs can use it")
@@ -149,7 +156,7 @@ struct CoolingPanel: View {
                 Spacer()
                 Button("Cool") { model.startCooling() }.buttonStyle(ChipStyle()).help("Turn the cooler on and hold the sensor at the setpoint")
                 Button("Warm Up") { model.warmUp() }.buttonStyle(ChipStyle()).disabled(!(c?.on ?? false))
-                    .help("Ramp the cooler down gently, then switch it off")
+                    .help(model.driver == .zwo ? "Switch the cooler off" : "Ramp the cooler down gently, then switch it off")
             }
         }
     }
@@ -158,13 +165,13 @@ struct CoolingPanel: View {
 struct ExposurePanel: View {
     @ObservedObject var model: CameraModel
     private var quick: [Double] {
-        model.chamCaps != nil ? [model.minExposure, 0.001, 0.01, 0.1, 1, 10].filter { $0 >= model.minExposure && $0 <= model.maxExposure }
+        model.wideExposure ? [model.minExposure, 0.001, 0.01, 0.1, 1, 10].filter { $0 >= model.minExposure && $0 <= model.maxExposure }
                               : [model.minExposure, 0.01, 0.1, 1, 10, 60]
     }
 
     var body: some View {
         Panel("Exposure") {
-            if model.chamCaps != nil {
+            if model.wideExposure {
                 ChameleonExposure(model: model)
             } else {
                 HStack(spacing: 6) {
@@ -199,10 +206,10 @@ struct ExposurePanel: View {
                     }
                 }.buttonStyle(ChipStyle()).help("Center the region on the sensor")
             }
-            if model.chamCaps != nil, let k = model.chamCaps, k.maxBin > 1 {
+            if model.wideExposure, model.maxBin > 1 {
                 HStack(spacing: 6) {
                     Text("Binning").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                    Segmented(selection: $model.bin, options: (1...k.maxBin).map { ($0, "\($0)×") })
+                    Segmented(selection: $model.bin, options: (1...model.maxBin).map { ($0, "\($0)×") })
                         .disabled(model.running)
                 }
                 .help("Combine pixels in the camera: 2× is 2 by 2 pixels. The subframe stays in sensor pixels.")
@@ -272,8 +279,9 @@ struct SensorPanel: View {
         Panel("Gain/offset", collapsed: true) {
             if let g = model.gain {
                 Picker("Presets", selection: $model.gainMode) {
-                    ForEach(GainMode.allCases) { m in
-                        if let v = g.presets[m] { Text("\(m.label) (\(v.gain), \(v.offset))").tag(m) } else { Text(m.label).tag(m) }
+                    ForEach(GainMode.allCases.filter { g.labels.isEmpty || $0 == .custom || g.labels[$0] != nil }) { m in
+                        let name = g.labels[m] ?? m.label
+                        if let v = g.presets[m] { Text("\(name) (\(v.gain), \(v.offset))").tag(m) } else { Text(name).tag(m) }
                     }
                 }
                 .font(.system(size: 13.5))
@@ -529,6 +537,49 @@ struct ChameleonOptionsPanel: View {
         case "Mono12Packed": "Mono12Packed (12-bit)"
         case "Mono16": "Mono16 (16-bit)"
         default: f
+        }
+    }
+}
+
+/// The ZWO camera's other settings, in the place of the Chameleon's: USB bandwidth and speed, binning mode, flip
+/// and the anti-dew heater.
+struct ZWOOptionsPanel: View {
+    @ObservedObject var model: CameraModel
+    let caps: ZWOCaps
+    var body: some View {
+        Panel("All camera options", collapsed: true, onExpand: { model.refreshAdvanced() }) {
+            if let z = model.advanced?.zwo {
+                if let lo = caps.bandwidthMin, let hi = caps.bandwidthMax {
+                    HStack(spacing: 6) {
+                        Text("USB bandwidth").foregroundStyle(.secondary)
+                        IntField(title: "%", value: Binding(get: { z.bandwidth }, set: { model.setAdvanced(.zwoBandwidth($0), "USB bandwidth \(min(max($0, lo), hi))%") }), width: 50)
+                        Text("% (\(lo)–\(hi))").foregroundStyle(.tertiary)
+                    }.font(.system(size: 13.5))
+                    .help("The share of the USB link the camera may use. Lower it when two cameras share a hub or frames drop.")
+                }
+                if caps.hasHighSpeed {
+                    Toggle("High-speed mode", isOn: Binding(get: { z.highSpeed }, set: { model.setAdvanced(.zwoHighSpeed($0), "High-speed mode \($0 ? "on" : "off")") }))
+                        .font(.system(size: 13.5)).disabled(model.running)
+                        .help("Faster readout at the cost of more noise")
+                }
+                if caps.hasHardwareBin {
+                    Toggle("Hardware binning", isOn: Binding(get: { z.hardwareBin }, set: { model.setAdvanced(.zwoHardwareBin($0), "Hardware binning \($0 ? "on" : "off")") }))
+                        .font(.system(size: 13.5)).disabled(model.running)
+                        .help("Bin in the sensor instead of in the SDK")
+                }
+                if caps.hasFlip {
+                    Picker("Flip", selection: Binding(get: { z.flip }, set: { model.setAdvanced(.zwoFlip($0), "Flip \(["none", "horizontal", "vertical", "both"][$0])") })) {
+                        Text("None").tag(0); Text("Horizontal").tag(1); Text("Vertical").tag(2); Text("Both").tag(3)
+                    }
+                    .font(.system(size: 13.5)).disabled(model.running)
+                    .help("Flip the image in the SDK, before it is sent to the app")
+                }
+                if caps.hasAntiDew {
+                    Toggle("Anti-dew heater", isOn: Binding(get: { z.antiDew }, set: { model.setAdvanced(.zwoAntiDew($0), "Anti-dew heater \($0 ? "on" : "off")") }))
+                        .font(.system(size: 13.5))
+                        .help("Warm the window to keep dew off")
+                }
+            }
         }
     }
 }

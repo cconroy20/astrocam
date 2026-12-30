@@ -120,8 +120,13 @@ final class CameraModel: ObservableObject {
 
     // Exposure
     /// The shortest exposure: Atik's stated minimum for the Apx26, the camera's own bound for a Chameleon.
-    var minExposure: Double { chamCaps.map { max($0.exposureMin, 1e-5) } ?? 0.001 }
-    var maxExposure: Double { chamCaps?.exposureMax ?? 3600 }
+    var minExposure: Double { chamCaps.map { max($0.exposureMin, 1e-5) } ?? caps?.zwo.map { $0.exposureMin } ?? 0.001 }
+    var maxExposure: Double { chamCaps?.exposureMax ?? caps?.zwo?.exposureMax ?? 3600 }
+    /// Cameras that bin in the sensor or the SDK (Chameleon, ZWO); the Atik cameras bin only in software.
+    var hardwareBinning: Bool { props?.driver == .aravis || props?.driver == .zwo }
+    var maxBin: Int { chamCaps?.maxBin ?? caps?.zwo?.maxBin ?? 1 }
+    /// Cameras whose exposure time is a field in µs, ms or s with a log slider.
+    var wideExposure: Bool { chamCaps != nil || caps?.zwo != nil }
     @Published var exposure: Double {
         didSet {
             defaults.set(exposure, forKey: "exposure")
@@ -325,7 +330,7 @@ final class CameraModel: ObservableObject {
         processQueue = DispatchQueue(label: "astro.background." + key, qos: .userInitiated)
         UserDefaults.standard.set(true, forKey: "panel.Cooling")        // the cooling section opens at every launch
         setpoint = d.object(forKey: "setpoint") as? Double ?? -10
-        exposure = max(d.object(forKey: "exposure") as? Double ?? (device?.driver == .aravis ? 0.02 : 1), 1e-5)
+        exposure = max(d.object(forKey: "exposure") as? Double ?? (device?.driver == .aravis ? 0.02 : device?.driver == .zwo ? 0.1 : 1), 1e-5)
         bin = (d.object(forKey: "bin") as? NSNumber)?.intValue ?? 1
         colorMap = d.string(forKey: "colorMap").flatMap(ColorMap.init) ?? .gray
         bgModel = d.string(forKey: "bgModel").flatMap(BackgroundModel.init) ?? .off
@@ -400,6 +405,10 @@ final class CameraModel: ObservableObject {
                     want.binSum = d.object(forKey: "ch.binSum") as? Bool ?? false
                     applied = try? cam.apply(want)
                 }
+                if caps.zwo != nil, let d = self.defaults.object(forKey: "zwo.gain") as? Int, let o = self.defaults.object(forKey: "zwo.offset") as? Int {
+                    try? cam.setGain(d, offset: o)       // a ZWO camera forgets its gain when it loses power
+                }
+                let g2 = caps.zwo != nil ? try? cam.gainState() : g
                 let temp = cam.deviceTemperature()
                 self.camera = cam
                 let p = cam.properties
@@ -407,7 +416,7 @@ final class CameraModel: ObservableObject {
                     self.busy = false
                     self.connected = true
                     self.props = p
-                    self.setGainState(g)
+                    self.setGainState(g2 ?? g)
                     self.speed = s
                     if s == .fast { self.setSpeed(.powerSave) }   // Fast would leave exposures waiting forever
                     self.cooling = c
@@ -422,6 +431,11 @@ final class CameraModel: ObservableObject {
                         if !p.superSpeed {
                             self.note("The camera is on a \(p.linkSpeed) USB link, not SuperSpeed. Use a USB 3 cable and port: the frame rate is limited to a fraction of the camera's maximum.", error: true)
                         }
+                    }
+                    if let k = caps.zwo {
+                        self.exposure = min(max(self.exposure, k.exposureMin), k.exposureMax)
+                        self.bin = min(max(self.bin, 1), k.maxBin)
+                        if !p.superSpeed { self.note("The camera is on a \(p.linkSpeed) link, not SuperSpeed. Use a USB 3 cable and port.", error: true) }
                     }
                     if let c, c.on { self.note("Cooler is already on.") }
                     if self.subframe.width > p.width || self.subframe.height > p.height ||
@@ -446,7 +460,7 @@ final class CameraModel: ObservableObject {
     /// A tab title: the model without its family prefix, and the end of the serial number.
     static func shortTitle(_ p: CameraProperties, fallback: String) -> String {
         if p.driver == .sim { return fallback }
-        var m = p.model.replacingOccurrences(of: "Chameleon3 ", with: "").replacingOccurrences(of: "Atik ", with: "")
+        var m = p.model.replacingOccurrences(of: "Chameleon3 ", with: "").replacingOccurrences(of: "Atik ", with: "").replacingOccurrences(of: "ZWO ", with: "")
         if m.isEmpty { m = fallback }
         let sn = p.serial.count > 6 ? "…" + p.serial.suffix(6) : p.serial
         return sn.isEmpty ? m : "\(m) · \(sn)"
@@ -561,7 +575,7 @@ final class CameraModel: ObservableObject {
     }
 
     func warmUp() {
-        onCamera("Warm up", { try $0.warmUp() }) { self.note("Warming up: the cooler ramps down and then switches off."); self.refreshStatus() }
+        onCamera("Warm up", { try $0.warmUp() }) { self.note(self.driver == .zwo ? "Cooler switched off." : "Warming up: the cooler ramps down and then switches off."); self.refreshStatus() }
     }
 
     // MARK: - Gain and readout
@@ -581,6 +595,7 @@ final class CameraModel: ObservableObject {
             do {
                 if mode == .custom { try cam.setGain(cg, offset: co) } else { try cam.setPreset(mode) }
                 let g = try cam.gainState()
+                if cam.properties.driver == .zwo, let a = g?.active { self.defaults.set(a.gain, forKey: "zwo.gain"); self.defaults.set(a.offset, forKey: "zwo.offset") }
                 Task { @MainActor in
                     self.setGainState(g)
                     if let a = g?.active { self.note("Gain \(a.gain), offset \(a.offset) (\(mode.label.lowercased())).") }
@@ -655,6 +670,9 @@ final class CameraModel: ObservableObject {
 
     // MARK: - Exposure sequence
 
+    /// Loop streams from cameras that do (Chameleon, ZWO); the Atik cameras repeat single exposures.
+    private var cameraStreams: Bool { props?.driver == .aravis || props?.driver == .zwo }
+
     var canExpose: Bool { connected && !running && !busy }
 
     func expose(loop: Bool = false) {
@@ -667,7 +685,7 @@ final class CameraModel: ObservableObject {
         runID += 1
         sequenceDone = 0
         sequenceTotal = loop ? 0 : max(1, count)
-        liveActive = loop && props?.driver == .aravis
+        liveActive = loop && (cameraStreams)
         fps = nil
         fpsMarks = []
         if liveActive { beginLive() } else { beginNext() }
@@ -683,7 +701,7 @@ final class CameraModel: ObservableObject {
     private func beginLive() {
         let secs = max(exposure, minExposure)
         let sub = useSubframe ? clampedSubframe() : nil
-        let b = props?.driver == .aravis ? bin : 1
+        let b = hardwareBinning ? bin : 1
         exposureSettings = (kind: .light, exposure: secs, bin: b, sub: sub)
         let id = runID
         progress = ExposureProgress(phase: .exposing, remaining: secs)
@@ -781,7 +799,7 @@ final class CameraModel: ObservableObject {
         guard running, !stopRequested else { return }
         let secs = max(exposure, minExposure)
         let sub = useSubframe ? clampedSubframe() : nil
-        let settings = (kind: FrameKind.light, exposure: secs, bin: props?.driver == .aravis ? bin : 1, sub: sub)   // Apx cameras bin only in software
+        let settings = (kind: FrameKind.light, exposure: secs, bin: hardwareBinning ? bin : 1, sub: sub)   // Apx cameras bin only in software
         exposureSettings = settings
         finishing = false
         pollErrors = 0

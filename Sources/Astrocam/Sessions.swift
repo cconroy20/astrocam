@@ -137,5 +137,5 @@ final class Sessions: ObservableObject {
 }
 
 extension CameraDriver: CaseIterable {
-    public static var allCases: [CameraDriver] { [.atik, .aravis, .sim] }
+    public static var allCases: [CameraDriver] { [.atik, .aravis, .zwo, .sim] }
 }
