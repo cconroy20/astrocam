@@ -11,11 +11,16 @@ struct ControlColumn: View {
             VStack(spacing: 0) {
                 if model.connected && ProcessInfo.processInfo.environment["ASTRO_OPTIONS"] != nil { OptionsPanel(model: model) }   // snapshot hook
                 CameraPanel(model: model)
-                if model.connected { CoolingPanel(model: model) }
+                // Each panel shows only for a camera that has what it controls. The Chameleon's temperature, gain
+                // and options take the places of the Atik's cooling, gain/offset and options.
+                if model.connected, model.caps?.hasCooling ?? true { CoolingPanel(model: model) }
+                if model.connected, model.chamCaps?.hasTemperature == true { TemperaturePanel(model: model) }
                 if model.connected && model.isSimulated { SimulatorPanel(model: model) }
                 if model.connected {
-                    SensorPanel(model: model)
-                    OptionsPanel(model: model)
+                    if model.caps?.hasPresets ?? true { SensorPanel(model: model) }
+                    if let k = model.chamCaps { ChameleonGainPanel(model: model, caps: k) }
+                    if model.caps?.hasAdvanced ?? true { OptionsPanel(model: model) }
+                    if let k = model.chamCaps { ChameleonOptionsPanel(model: model, caps: k) }
                     ExposurePanel(model: model)
                 }
                 SavingPanel(model: model)
@@ -82,23 +87,49 @@ struct CameraPanel: View {
         Panel("Camera") {
             if let p = model.props {
                 Text(p.model).font(.system(size: 16.5, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.text)
-                    .help(String(format: "%@ %@, %.2f µm pixels, Atik SDK %d", p.manufacturer, p.model, p.pixelX, p.sdkVersion))
+                    .help(model.driver == .aravis
+                          ? String(format: "%@ %@, %.2f µm pixels, Aravis %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
+                          : String(format: "%@ %@, %.2f µm pixels, Atik SDK %d", p.manufacturer, p.model, p.pixelX, p.sdkVersion))
                 Readout("Sensor", "\(p.width) × \(p.height)")
+                if model.driver == .aravis {
+                    Readout("Link", p.linkSpeed.isEmpty ? "not reported" : p.linkSpeed, tint: p.superSpeed ? nil : Theme.warn)
+                        .help("USB link speed the camera reports. A Chameleon needs SuperSpeed (USB 3) for its full frame rate.")
+                    if !p.superSpeed {
+                        Text("Not SuperSpeed: use a USB 3 cable and port. The frame rate is a fraction of the camera's maximum.")
+                            .font(.system(size: 12.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Readout("Bit depth", model.cham.pixelFormat.isEmpty ? "–" : "\(model.cham.pixelFormat), \(p.adcBits)-bit sensor")
+                }
                 Button("Disconnect") { model.disconnect() }.buttonStyle(ChipStyle()).disabled(model.running)
                     .help("Release the camera so other programs can use it")
             } else {
-                Picker("", selection: $model.selection) {
-                    ForEach(model.choices) { Text($0.name).tag($0.id) }
+                Text(model.title).font(.system(size: 16.5, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.text)
+                if let d = model.device {
+                    Readout("Serial", d.serial.isEmpty ? "–" : d.serial)
+                    Readout("Driver", d.driver.label)
                 }
-                .labelsHidden()
+                Text(model.lost ? "The camera was disconnected. It reconnects when plugged in again."
+                                : "Not connected.").font(.system(size: 13.5)).foregroundStyle(.secondary)
                 HStack {
                     Button("Connect") { model.connect() }.buttonStyle(ChipStyle(active: true))
-                        .help("Connect to the selected camera. An Atik needs its 12 V supply as well as USB.")
-                    Button("Rescan USB") { model.rescan() }.buttonStyle(ChipStyle()).help("Look for cameras on USB again")
+                        .help("Connect to this camera. An Atik needs its 12 V supply as well as USB.")
                     if model.busy { ProgressView().controlSize(.small) }
                 }
                 .disabled(model.busy)
             }
+        }
+    }
+}
+
+/// The Chameleon's temperature and the frame rate, in the place the Atik's cooling takes.
+struct TemperaturePanel: View {
+    @ObservedObject var model: CameraModel
+    var body: some View {
+        Panel("Temperature") {
+            Readout("Camera", model.deviceTemp.map { String(format: "%.1f °C", $0) } ?? "–")
+                .help("The camera body's own sensor (DeviceTemperature). It has no cooler.")
+            Readout("Frame rate", model.fps.map { String(format: "%.1f /s", $0) } ?? "–")
+                .help("Frames per second received while Loop runs")
         }
     }
 }
@@ -126,21 +157,28 @@ struct CoolingPanel: View {
 
 struct ExposurePanel: View {
     @ObservedObject var model: CameraModel
-    private var quick: [Double] { [CameraModel.minExposure, 0.01, 0.1, 1, 10, 60] }
+    private var quick: [Double] {
+        model.chamCaps != nil ? [model.minExposure, 0.001, 0.01, 0.1, 1, 10].filter { $0 >= model.minExposure && $0 <= model.maxExposure }
+                              : [model.minExposure, 0.01, 0.1, 1, 10, 60]
+    }
 
     var body: some View {
         Panel("Exposure") {
-            HStack(spacing: 6) {
-                Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                NumberField(title: "s", value: $model.exposure, width: 76, minimum: CameraModel.minExposure)
-                Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
+            if model.chamCaps != nil {
+                ChameleonExposure(model: model)
+            } else {
+                HStack(spacing: 6) {
+                    Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    NumberField(title: "s", value: $model.exposure, width: 76, minimum: model.minExposure)
+                    Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
+                }
+                .help("Exposure time in seconds")
             }
-            .help("Exposure time in seconds")
             HStack(spacing: 4) {
                 ForEach(quick, id: \.self) { q in
-                    Button(q < 1 ? String(format: "%g", q) : String(format: "%.0f", q)) { model.exposure = q }
+                    Button(q < 0.001 ? String(format: "%.0f µ", q * 1e6) : q < 1 ? String(format: "%g", q) : String(format: "%.0f", q)) { model.exposure = q }
                         .buttonStyle(ChipStyle(selected: model.exposure == q))
-                        .help("\(String(format: "%g", q)) s")
+                        .help(q < 0.001 ? String(format: "%.0f µs", q * 1e6) : "\(String(format: "%g", q)) s")
                 }
             }
             Toggle("Subframe", isOn: $model.useSubframe).font(.system(size: 13.5))
@@ -160,6 +198,14 @@ struct ExposurePanel: View {
                         model.subframe.y = (p.height - model.subframe.height) / 2
                     }
                 }.buttonStyle(ChipStyle()).help("Center the region on the sensor")
+            }
+            if model.chamCaps != nil, let k = model.chamCaps, k.maxBin > 1 {
+                HStack(spacing: 6) {
+                    Text("Binning").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Segmented(selection: $model.bin, options: (1...k.maxBin).map { ($0, "\($0)×") })
+                        .disabled(model.running)
+                }
+                .help("Combine pixels in the camera: 2× is 2 by 2 pixels. The subframe stays in sensor pixels.")
             }
             HStack(spacing: 6) {
                 Text("Frames").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
@@ -189,7 +235,7 @@ struct ExposureProgressView: View {
     @ObservedObject var model: CameraModel
     var body: some View {
         let p = model.progress
-        let total = max(model.exposure, CameraModel.minExposure)
+        let total = max(model.exposure, model.minExposure)
         let fraction: Double = switch p.phase {
         case .exposing: 1 - min(1, p.remaining / total)
         case .downloading, .reading: Double(p.download) / 100
@@ -200,7 +246,8 @@ struct ExposureProgressView: View {
             HStack {
                 Text(phaseText(p)).monospacedDigit()
                 Spacer()
-                Text(model.looping ? "frame \(model.sequenceDone + 1), looping" :
+                Text(model.liveActive ? (model.fps.map { String(format: "streaming, %.1f frames/s", $0) } ?? "streaming") :
+                        model.looping ? "frame \(model.sequenceDone + 1), looping" :
                         model.sequenceTotal > 1 ? "frame \(min(model.sequenceDone + 1, model.sequenceTotal)) of \(model.sequenceTotal)" : "")
             }
             .font(.system(size: 12.5)).foregroundStyle(.secondary)
@@ -380,6 +427,108 @@ struct OptionsPanel: View {
                 .help(o.note + (o.handledElsewhere ? (o.id == 14 ? " (set with the Readout menu)" : " (set with the Presets menu)") : ""))
             }
             Button("Read Again") { model.refreshAdvanced() }.buttonStyle(ChipStyle()).help("Read the option table from the camera again")
+        }
+    }
+}
+
+/// The Chameleon's exposure: a field in microseconds, milliseconds or seconds, and a slider that runs on a log
+/// scale from the camera's shortest time to its longest.
+struct ChameleonExposure: View {
+    @ObservedObject var model: CameraModel
+    @AppStorage("exposureUnit") private var unit = "ms"
+    private var scale: Double { unit == "µs" ? 1e-6 : unit == "ms" ? 1e-3 : 1 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                NumberField(title: unit, value: Binding(get: { model.exposure / scale }, set: { model.exposure = min(max($0 * scale, model.minExposure), model.maxExposure) }),
+                            width: 76, format: .number.precision(.fractionLength(0...4)).grouping(.never))
+                Segmented(selection: $unit, options: [("µs", "µs"), ("ms", "ms"), ("s", "s")])
+            }
+            .help("Exposure time. The camera's range is \(String(format: "%g µs to %g s", model.minExposure * 1e6, model.maxExposure)).")
+            Slider(value: Binding(get: { log10(max(model.exposure, model.minExposure)) },
+                                  set: { model.exposure = min(max(pow(10, $0), model.minExposure), model.maxExposure) }),
+                   in: log10(model.minExposure)...log10(model.maxExposure))
+                .help("Exposure time on a log scale")
+        }
+    }
+}
+
+/// Gain and black level, in the place the Atik's gain/offset takes.
+struct ChameleonGainPanel: View {
+    @ObservedObject var model: CameraModel
+    let caps: ChameleonCaps
+    var body: some View {
+        Panel("Gain") {
+            if let lo = caps.gainMin, let hi = caps.gainMax {
+                HStack(spacing: 6) {
+                    Text("Gain").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
+                    NumberField(title: "dB", value: Binding(get: { model.cham.gain }, set: { v in model.setChameleon { $0.gain = min(max(v, lo), hi) } }),
+                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never))
+                    Text("dB").foregroundStyle(.secondary)
+                    Text(String(format: "%.0f–%.0f", lo, hi)).foregroundStyle(.tertiary)
+                }.font(.system(size: 13.5))
+                Slider(value: Binding(get: { model.cham.gain }, set: { v in model.setChameleon { $0.gain = v } }), in: lo...hi)
+                    .help("Analog gain in decibels. Auto gain is off.")
+            }
+            if let lo = caps.blackMin, let hi = caps.blackMax, let b = model.cham.blackLevel {
+                HStack(spacing: 6) {
+                    Text("Black").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
+                    NumberField(title: "%", value: Binding(get: { b }, set: { v in model.setChameleon { $0.blackLevel = min(max(v, lo), hi) } }),
+                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never))
+                    Text("%").foregroundStyle(.secondary)
+                    Text(String(format: "%.0f–%.1f", lo, hi)).foregroundStyle(.tertiary)
+                }.font(.system(size: 13.5))
+                .help("The offset the camera adds before conversion, in percent of full scale")
+            }
+        }
+    }
+}
+
+/// The Chameleon's other settings: pixel format, frame-rate limit, binning mode, mirroring.
+struct ChameleonOptionsPanel: View {
+    @ObservedObject var model: CameraModel
+    let caps: ChameleonCaps
+    var body: some View {
+        Panel("All camera options", collapsed: true) {
+            Picker("Pixel format", selection: Binding(get: { model.cham.pixelFormat }, set: { v in model.setChameleon { $0.pixelFormat = v } })) {
+                ForEach(caps.pixelFormats, id: \.self) { Text(Self.label($0)).tag($0) }
+            }
+            .font(.system(size: 13.5)).disabled(model.running)
+            .help("Counts are kept as the camera sends them: 8, 12 or 16 bits. Mono16 holds the 12-bit data shifted up four bits.")
+            if let lo = caps.frameRateMin, let hi = caps.frameRateMax {
+                HStack(spacing: 6) {
+                    Text("Rate limit").foregroundStyle(.secondary)
+                    NumberField(title: "Hz", value: Binding(get: { model.cham.frameRate }, set: { v in model.setChameleon { $0.frameRate = v <= 0 ? 0 : min(max(v, lo), hi) } }),
+                                width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never))
+                    Text("Hz  (0 = none)").foregroundStyle(.secondary)
+                }.font(.system(size: 13.5))
+                .help("Limit the frame rate. With no limit the rate follows the exposure time and the USB link, up to \(String(format: "%.1f", hi)) Hz.")
+            }
+            if caps.hasBinningMode {
+                Toggle("Binning adds pixels", isOn: Binding(get: { model.cham.binSum }, set: { v in model.setChameleon { $0.binSum = v } }))
+                    .font(.system(size: 13.5)).disabled(model.running)
+                    .help("Add the binned pixels instead of averaging them")
+            }
+            if caps.hasReverse {
+                HStack(spacing: 14) {
+                    Toggle("Mirror X", isOn: Binding(get: { model.cham.reverseX }, set: { v in model.setChameleon { $0.reverseX = v } }))
+                    Toggle("Mirror Y", isOn: Binding(get: { model.cham.reverseY }, set: { v in model.setChameleon { $0.reverseY = v } }))
+                }
+                .font(.system(size: 13.5)).disabled(model.running)
+                .help("Flip the image in the camera, before it is sent")
+            }
+        }
+    }
+
+    static func label(_ f: String) -> String {
+        switch f {
+        case "Mono8": "Mono8 (8-bit)"
+        case "Mono12p": "Mono12p (12-bit, packed)"
+        case "Mono12Packed": "Mono12Packed (12-bit)"
+        case "Mono16": "Mono16 (16-bit)"
+        default: f
         }
     }
 }

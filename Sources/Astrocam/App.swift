@@ -5,56 +5,80 @@ import AstroCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let shared = CameraModel()
-    var model: CameraModel? { shared }
+    let sessions = Sessions()
+    /// The tab in front, which menu commands and the debug hooks act on.
+    var model: CameraModel? { sessions.active }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    /// With the cooler on, asks whether to warm the sensor before quitting. A sudden stop from deep cooling
+    /// With a cooler on, asks whether to warm the sensors before quitting. A sudden stop from deep cooling
     /// is hard on the sensor, so warming is the default.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            guard let m = model else { return .terminateNow }
-            guard m.connected, m.cooling?.on == true, ProcessInfo.processInfo.environment["ASTRO_SNAPSHOT"] == nil else {
-                m.shutdown(warm: false)
+            let cooled = sessions.tabs.filter { $0.connected && $0.cooling?.on == true }
+            guard !cooled.isEmpty, ProcessInfo.processInfo.environment["ASTRO_SNAPSHOT"] == nil else {
+                sessions.shutdownAll(warm: false)
                 return .terminateNow
             }
             let alert = NSAlert()
-            alert.messageText = "The cooler is on."
+            alert.messageText = cooled.count == 1 ? "The cooler is on." : "\(cooled.count) coolers are on."
             alert.informativeText = "Warm Up and Quit tells the camera to ramp the cooler down. The camera does this itself after the app quits, as long as it keeps its 12 V supply."
             alert.addButton(withTitle: "Warm Up and Quit")
             alert.addButton(withTitle: "Quit, Leave Cooler On")
             alert.addButton(withTitle: "Cancel")
             switch alert.runModal() {
-            case .alertFirstButtonReturn: m.shutdown(warm: true); return .terminateNow
-            case .alertSecondButtonReturn: m.shutdown(warm: false); return .terminateNow
+            case .alertFirstButtonReturn: sessions.shutdownAll(warm: true); return .terminateNow
+            case .alertSecondButtonReturn: sessions.shutdownAll(warm: false); return .terminateNow
             default: return .terminateCancel
             }
         }
     }
 
-    /// Debug hook for checking the layout: ASTRO_SNAPSHOT=out.png draws the window into a PNG and quits.
-    /// ASTRO_SIM=1 connects the simulated camera and takes one frame; ASTRO_OPEN=file.fits opens a file;
-    /// ASTRO_STAR=x,y measures a star; ASTRO_BOX=x,y,w,h draws a box; ASTRO_SUBFRAME=1 makes the box the readout region.
+    /// Debug hooks for checking the layout. ASTRO_SNAPSHOT=out.png draws the window into a PNG and quits.
+    /// ASTRO_SIM=1 opens a simulator tab and takes one frame; ASTRO_SIM2=1 opens a second simulator tab with the
+    /// scene in ASTRO_SCENE2 and takes a frame there too; ASTRO_OPEN=file.fits opens a file;
+    /// ASTRO_STAR=x,y measures a star; ASTRO_BOX=x,y,w,h draws a box; ASTRO_SUBFRAME=1 makes the box the readout
+    /// region; ASTRO_LOOP=1 starts a loop in each tab that has a camera. The measurement hooks act on the tab
+    /// in front. ASTRO_TAB=N brings tab N (from 0) to the front before the snapshot.
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         MainActor.assumeIsolated {
-            guard let m = model else { return }
-            if env["ASTRO_SIM"] != nil {
-                m.selection = "sim"
-                if let k = env["ASTRO_SCENE"], let kind = SimSceneKind(rawValue: k) { m.simScene.kind = kind }
-                if env["ASTRO_BGMODEL"] != nil { m.bgShowModel = true }
-                m.connect()
+            let looping = env["ASTRO_LOOP"] != nil
+            func startFrames(_ m: CameraModel, _ exposure: Double?) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     MainActor.assumeIsolated {
-                        if let e = env["ASTRO_EXP"].flatMap(Double.init) { m.exposure = e }
-                        m.expose()
+                        if let e = exposure { m.exposure = e }
+                        m.expose(loop: looping)
+                    }
+                }
+            }
+            if env["ASTRO_SIM"] != nil || env["ASTRO_SIM2"] != nil {
+                let scene = env["ASTRO_SCENE"].flatMap { SimSceneKind(rawValue: $0) }
+                let m = sessions.openSimulator(scene: scene)
+                if env["ASTRO_BGMODEL"] != nil { m.bgShowModel = true }
+                startFrames(m, env["ASTRO_EXP"].flatMap(Double.init))
+                if env["ASTRO_SIM2"] != nil {
+                    let m2 = sessions.openSimulator(scene: env["ASTRO_SCENE2"].flatMap { SimSceneKind(rawValue: $0) })
+                    startFrames(m2, env["ASTRO_EXP2"].flatMap(Double.init))
+                }
+                if env["ASTRO_WITH_CAMERAS"] != nil {
+                    sessions.start()
+                    if looping {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                            MainActor.assumeIsolated { for m in self.sessions.tabs where m.connected && !m.isSimulated { m.expose(loop: true) } }
+                        }
                     }
                 }
             } else if let f = env["ASTRO_OPEN"] {
+                let m = sessions.openSimulator()
                 m.open(URL(fileURLWithPath: f))
             } else {
-                m.rescan(connectIfOne: true)
+                sessions.start()
+                if looping {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        MainActor.assumeIsolated { for m in self.sessions.tabs where m.connected { m.expose(loop: true) } }
+                    }
+                }
             }
         }
         if env["ASTRO_SWEEP"] != nil {
@@ -64,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wait = Double(env["ASTRO_WAIT"] ?? "") ?? 6
         DispatchQueue.main.asyncAfter(deadline: .now() + wait - 1.5) {
             MainActor.assumeIsolated {
+                if let n = env["ASTRO_TAB"].flatMap(Int.init), self.sessions.tabs.indices.contains(n) { self.sessions.activate(self.sessions.tabs[n]) }
                 guard let m = self.model else { return }
                 if let s = env["ASTRO_STAR"]?.split(separator: ",").compactMap({ Double($0) }), s.count == 2 {
                     m.measureStar(at: CGPoint(x: s[0], y: s[1]))
@@ -123,6 +148,121 @@ extension AppDelegate {
                 }
             }
         }
+    }
+}
+
+/// The window: a strip of tabs, one per camera, over the active camera's view. Every tab's view stays alive,
+/// so each keeps its own zoom and position; the others are hidden.
+struct RootView: View {
+    @ObservedObject var sessions: Sessions
+    var body: some View {
+        VStack(spacing: 0) {
+            TabBar(sessions: sessions)
+            ZStack {
+                if sessions.tabs.isEmpty { EmptyTabs(sessions: sessions) }
+                ForEach(sessions.tabs, id: \.id) { m in
+                    let on = m.id == sessions.active?.id
+                    ContentView(model: m)
+                        .opacity(on ? 1 : 0)
+                        .allowsHitTesting(on)
+                        .zIndex(on ? 1 : 0)
+                }
+            }
+        }
+        .background(Theme.panel)
+        .preferredColorScheme(.dark)
+        .tint(Theme.accent)
+    }
+}
+
+/// What the window shows with no tab open.
+struct EmptyTabs: View {
+    @ObservedObject var sessions: Sessions
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("No camera found").font(.system(size: 16.5, weight: .semibold)).foregroundStyle(Theme.text)
+            Text("Plug in an Atik or Chameleon camera and a tab opens. The simulator needs no camera.")
+                .font(.system(size: 13.5)).foregroundStyle(.secondary)
+            HStack {
+                Button("Open Simulator") { sessions.openSimulator() }.buttonStyle(ChipStyle(active: true))
+                Button("Scan Again") { sessions.rescanNow() }.buttonStyle(ChipStyle())
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 1220, minHeight: 760)
+    }
+}
+
+struct TabBar: View {
+    @ObservedObject var sessions: Sessions
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(sessions.tabs, id: \.id) { m in TabChip(model: m, sessions: sessions) }
+            Menu {
+                ForEach(sessions.available) { d in
+                    Button("\(d.name)  \(d.serial)  (\(d.driver.label))") { sessions.activate(sessions.openTab(d)) }
+                }
+                if !sessions.available.isEmpty { Divider() }
+                Button("Simulator") { sessions.openSimulator() }
+                Button("Scan Again") { sessions.rescanNow() }
+            } label: {
+                Image(systemName: "plus").font(.system(size: 12, weight: .semibold)).frame(width: 30, height: 28)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Open another camera, or the simulator")
+            Spacer(minLength: 0)
+        }
+        .frame(height: 30)
+        .background(Theme.paper)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.rule).frame(height: 1) }
+    }
+}
+
+struct TabChip: View {
+    @ObservedObject var model: CameraModel
+    @ObservedObject var sessions: Sessions
+    var body: some View {
+        let on = model.id == sessions.active?.id
+        HStack(spacing: 7) {
+            StatusDot(status: model.status)
+            Text(model.title).font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(on ? Theme.text : Color.secondary)
+            Button { sessions.close(model) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                .buttonStyle(.plain).foregroundStyle(.secondary).help("Close this tab and release its camera")
+        }
+        .padding(.horizontal, 12).frame(height: 30)
+        .frame(maxWidth: 260)
+        .background(on ? Theme.panel : Color.clear)
+        .overlay(alignment: .top) { Rectangle().fill(on ? Theme.accent : Color.clear).frame(height: 2) }
+        .overlay(alignment: .trailing) { Rectangle().fill(Theme.rule).frame(width: 1) }
+        .contentShape(Rectangle())
+        .onTapGesture { sessions.activate(model) }
+        .help(model.props.map { "\($0.manufacturer) \($0.model), serial \($0.serial), \($0.driver.label)" } ?? model.title)
+    }
+}
+
+/// A tab's status: idle, exposing or streaming, error, or disconnected (hollow).
+struct StatusDot: View {
+    let status: TabStatus
+    private var helpText: String {
+        switch status {
+        case .idle: "Idle"
+        case .running: "Exposing or streaming"
+        case .error: "Error: see the log"
+        case .disconnected: "Not connected"
+        }
+    }
+    var body: some View {
+        Group {
+            switch status {
+            case .idle: Circle().fill(Theme.heading)
+            case .running: Circle().fill(Theme.accent)
+            case .error: Circle().fill(Theme.warn)
+            case .disconnected: Circle().stroke(Theme.heading, lineWidth: 1.2)
+            }
+        }
+        .frame(width: 8, height: 8)
+        .help(helpText)
     }
 }
 
@@ -381,17 +521,19 @@ struct StatusBar: View {
     }
 }
 
-/// The Image menu. A struct of its own, so the Annulus check mark follows the model.
+/// The Image menu, acting on the tab in front. A struct of its own, so the Annulus check mark follows the model.
 struct ImageCommands: Commands {
-    @ObservedObject var model: CameraModel
+    @ObservedObject var sessions: Sessions
     var body: some Commands {
         CommandMenu("Image") {
-            Button("Fit to Window") { model.fitRequest += 1 }.keyboardShortcut("0")
-            Button("Reset Display") { model.resetDisplay() }.keyboardShortcut("r", modifiers: [.command, .shift])
+            let model = sessions.active
+            Button("Fit to Window") { model?.fitRequest += 1 }.keyboardShortcut("0").disabled(model == nil)
+            Button("Reset Display") { model?.resetDisplay() }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(model == nil)
             Divider()
-            Toggle("Show Annulus", isOn: $model.showAnnulus).keyboardShortcut("a", modifiers: [.command, .shift])
-            Button("Clear Source") { model.measureStar(at: nil) }.keyboardShortcut("k").disabled(model.star == nil)
-            Button("Clear Box") { model.box = nil }.keyboardShortcut("k", modifiers: [.command, .shift]).disabled(model.box == nil)
+            Toggle("Show Annulus", isOn: Binding(get: { model?.showAnnulus ?? false }, set: { model?.showAnnulus = $0 }))
+                .keyboardShortcut("a", modifiers: [.command, .shift]).disabled(model == nil)
+            Button("Clear Source") { model?.measureStar(at: nil) }.keyboardShortcut("k").disabled(model?.star == nil)
+            Button("Clear Box") { model?.box = nil }.keyboardShortcut("k", modifiers: [.command, .shift]).disabled(model?.box == nil)
         }
     }
 }
@@ -399,35 +541,48 @@ struct ImageCommands: Commands {
 @main
 struct AstrocamApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    private var model: CameraModel { delegate.shared }
+    private var sessions: Sessions { delegate.sessions }
 
     var body: some Scene {
-        Window("Atik Camera", id: "main") {
-            ContentView(model: model)
+        Window("Astrocam", id: "main") {
+            RootView(sessions: sessions)
         }
-        .defaultSize(width: 1440, height: 900)
+        .defaultSize(width: 1440, height: 930)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open FITS…") { model.openFile() }.keyboardShortcut("o")
+                Button("Open FITS…") { sessions.active?.openFile() }.keyboardShortcut("o")
+                Button("New Simulator Tab") { sessions.openSimulator() }.keyboardShortcut("t")
+                Button("Close Tab") { if let m = sessions.active { sessions.close(m) } }.keyboardShortcut("w").disabled(sessions.active == nil)
             }
             CommandGroup(replacing: .saveItem) {
-                Button("Save Frame") { model.save() }.keyboardShortcut("s")
-                Button("Save Frame As…") { model.saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
+                Button("Save Frame") { sessions.active?.save() }.keyboardShortcut("s")
+                Button("Save Frame As…") { sessions.active?.saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
             }
             CommandMenu("Camera") {
-                Button("Expose") { model.expose() }.keyboardShortcut(.return, modifiers: .command)
-                Button("Loop") { model.expose(loop: true) }.keyboardShortcut("l")
-                Button("Stop") { model.stop() }.keyboardShortcut(".")
+                Button("Expose") { sessions.active?.expose() }.keyboardShortcut(.return, modifiers: .command)
+                Button("Loop") { sessions.active?.expose(loop: true) }.keyboardShortcut("l")
+                Button("Stop") { sessions.active?.stop() }.keyboardShortcut(".")
                 Divider()
-                Button("Rescan USB") { model.rescan() }
-                Button("Disconnect") { model.disconnect() }
+                Button("Next Tab") { sessions.activateNext(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
+                Button("Previous Tab") { sessions.activateNext(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
+                Divider()
+                Button("Scan for Cameras") { sessions.rescanNow() }
+                Button("Disconnect") { sessions.active?.disconnect() }
             }
-            ImageCommands(model: model)
+            ImageCommands(sessions: sessions)
         }
         Window("Source Profile", id: "profile") {
-            ProfileView(model: model)
+            ActiveProfile(sessions: sessions)
         }
         .defaultSize(width: 680, height: 500)
         .windowResizability(.contentMinSize)
+    }
+}
+
+/// The profile window follows the tab in front.
+struct ActiveProfile: View {
+    @ObservedObject var sessions: Sessions
+    var body: some View {
+        if let m = sessions.active { ProfileView(model: m) } else { Text("No camera open").foregroundStyle(.secondary).padding(40) }
     }
 }

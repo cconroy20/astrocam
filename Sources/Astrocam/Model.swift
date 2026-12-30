@@ -32,13 +32,20 @@ final class SmoothCache: @unchecked Sendable {
     }
 }
 
-/// A camera the app can open: a real one on USB or the simulator.
-struct CameraChoice: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let device: DeviceInfo?            // nil for the simulator
-    static let simulated = CameraChoice(id: "sim", name: "Simulated camera", device: nil)
+/// A tab's saved settings. Each camera keeps its own, so two tabs never write to the same keys; a camera
+/// is known by its driver and serial number.
+struct Prefs {
+    let prefix: String
+    private let d = UserDefaults.standard
+    init(_ key: String) { prefix = "cam." + key + "." }
+    func set(_ v: Any?, forKey k: String) { d.set(v, forKey: prefix + k) }
+    func object(forKey k: String) -> Any? { d.object(forKey: prefix + k) }
+    func string(forKey k: String) -> String? { d.string(forKey: prefix + k) }
+    func data(forKey k: String) -> Data? { d.data(forKey: prefix + k) }
 }
+
+/// What a tab's status dot shows.
+enum TabStatus { case idle, running, error, disconnected }
 
 /// Units for positions and sizes on the image. Microns need the pixel size; arcseconds need a plate scale.
 enum LengthUnit: String, CaseIterable, Identifiable {
@@ -79,10 +86,17 @@ struct DisplayImage {
 @MainActor
 final class CameraModel: ObservableObject {
     // Camera
-    @Published var choices: [CameraChoice] = [.simulated]
-    @Published var selection: String = "sim"
+    /// The camera this tab belongs to: nil for the simulator.
+    let device: DeviceInfo?
+    let id = UUID()
+    let tabKey: String
+    @Published private(set) var title: String
     @Published private(set) var connected = false
     @Published private(set) var busy = false
+    /// The connection dropped (the camera was unplugged or stopped answering); the tab keeps its place and
+    /// reattaches when the same camera appears again.
+    @Published private(set) var lost = false
+    @Published private(set) var lastError = false
     @Published private(set) var props: CameraProperties?
     @Published private(set) var cooling: CoolingInfo?
     @Published var setpoint: Double { didSet { defaults.set(setpoint, forKey: "setpoint") } }
@@ -94,10 +108,26 @@ final class CameraModel: ObservableObject {
     @Published private(set) var caps: Capabilities?
     @Published private(set) var advanced: AdvancedState?
     @Published var coolerPower = 50
+    // Chameleon (Aravis) cameras
+    @Published private(set) var chamCaps: ChameleonCaps?
+    /// The settings the camera holds, as read back. Edits go through `setChameleon`.
+    @Published private(set) var cham = CameraSettings()
+    @Published private(set) var deviceTemp: Double?
+    /// Frames per second over the last second or two of a stream, as measured here.
+    @Published private(set) var fps: Double?
+    /// Binning for cameras that bin in hardware (the Chameleon); the Atik cameras bin only in software.
+    @Published var bin = 1 { didSet { defaults.set(bin, forKey: "bin") } }
 
     // Exposure
-    static let minExposure = 0.001                        // Atik's stated shortest exposure for the Apx26
-    @Published var exposure: Double { didSet { defaults.set(exposure, forKey: "exposure") } }
+    /// The shortest exposure: Atik's stated minimum for the Apx26, the camera's own bound for a Chameleon.
+    var minExposure: Double { chamCaps.map { max($0.exposureMin, 1e-5) } ?? 0.001 }
+    var maxExposure: Double { chamCaps?.exposureMax ?? 3600 }
+    @Published var exposure: Double {
+        didSet {
+            defaults.set(exposure, forKey: "exposure")
+            if running, liveActive, exposure != oldValue { setLiveExposure() }
+        }
+    }
     @Published var useSubframe = false
     @Published var subframe = Subframe(x: 0, y: 0, width: 1024, height: 1024)
     @Published var count = 1
@@ -258,9 +288,9 @@ final class CameraModel: ObservableObject {
 
     @Published private(set) var log: [LogLine] = []
 
-    private let defaults = UserDefaults.standard
-    private let cameraQueue = DispatchQueue(label: "astro.camera", qos: .userInitiated)
-    private let imageQueue = DispatchQueue(label: "astro.image", qos: .userInitiated)
+    private let defaults: Prefs
+    private let cameraQueue: DispatchQueue            // every call into this camera runs here, and only here
+    private let imageQueue: DispatchQueue
     private var camera: CameraBackend?                    // touched only on cameraQueue after connect
     private var statusTimer: Timer?
     private var pollTimer: Timer?
@@ -273,7 +303,7 @@ final class CameraModel: ObservableObject {
     private var displayVersion = 0
     private var rendering = false
     private var renderPending = false
-    private let processQueue = DispatchQueue(label: "astro.background", qos: .userInitiated)
+    private let processQueue: DispatchQueue
     private var rawSerial = 0                             // counts raw frames handed to show()
     private var shownRawSerial = 0                        // the raw frame the shown frame came from
     private var processing = false
@@ -283,11 +313,20 @@ final class CameraModel: ObservableObject {
     @Published private(set) var processingBackground = false
     private var exposureSettings: (kind: FrameKind, exposure: Double, bin: Int, sub: Subframe?)?
 
-    init() {
-        let d = UserDefaults.standard
-        d.set(true, forKey: "panel.Cooling")                 // the cooling section opens at every launch
+    /// A tab for a camera, or for the simulator when `device` is nil. `key` names the tab's saved settings.
+    init(device: DeviceInfo?, key: String, title: String, scene: SimSceneKind? = nil) {
+        self.device = device
+        self.tabKey = key
+        self.title = title
+        let d = Prefs(key)
+        defaults = d
+        cameraQueue = DispatchQueue(label: "astro.camera." + key, qos: .userInitiated)
+        imageQueue = DispatchQueue(label: "astro.image." + key, qos: .userInitiated)
+        processQueue = DispatchQueue(label: "astro.background." + key, qos: .userInitiated)
+        UserDefaults.standard.set(true, forKey: "panel.Cooling")        // the cooling section opens at every launch
         setpoint = d.object(forKey: "setpoint") as? Double ?? -10
-        exposure = max(d.object(forKey: "exposure") as? Double ?? 1, Self.minExposure)
+        exposure = max(d.object(forKey: "exposure") as? Double ?? (device?.driver == .aravis ? 0.02 : 1), 1e-5)
+        bin = (d.object(forKey: "bin") as? NSNumber)?.intValue ?? 1
         colorMap = d.string(forKey: "colorMap").flatMap(ColorMap.init) ?? .gray
         bgModel = d.string(forKey: "bgModel").flatMap(BackgroundModel.init) ?? .off
         bgBox = (d.object(forKey: "bgBox") as? NSNumber)?.doubleValue ?? 256
@@ -299,14 +338,16 @@ final class CameraModel: ObservableObject {
         smoothSize = (d.object(forKey: "smoothSize") as? NSNumber)?.doubleValue ?? 1.5
         gridSize = max((d.object(forKey: "gridSize") as? NSNumber)?.doubleValue ?? 500, 1)
         units = d.string(forKey: "units").flatMap(LengthUnit.init) ?? .px
-        simScene = d.data(forKey: "simScene").flatMap { try? JSONDecoder().decode(SimScene.self, from: $0) } ?? SimScene()
+        var sc = d.data(forKey: "simScene").flatMap { try? JSONDecoder().decode(SimScene.self, from: $0) } ?? SimScene()
+        if let scene { sc.kind = scene }
+        simScene = sc
         plateScale = d.object(forKey: "plateScale") as? Double ?? 0
         autosave = d.object(forKey: "autosave") as? Bool ?? false
         saveFormat = d.string(forKey: "saveFormat").flatMap(SaveFormat.init) ?? .fits
         nightFolders = d.object(forKey: "nightFolders") as? Bool ?? true
         prefix = d.string(forKey: "prefix") ?? ""
         object = d.string(forKey: "object") ?? ""
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Atik")
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Astrocam")
         saveFolder = d.string(forKey: "saveFolder").map { URL(fileURLWithPath: $0) } ?? docs
     }
 
@@ -319,37 +360,47 @@ final class CameraModel: ObservableObject {
 
     // MARK: - Connection
 
-    /// Looks for cameras on USB. With `connectIfOne`, opens the camera when exactly one is found.
-    func rescan(connectIfOne: Bool = false) {
-        guard !connected else { return }
-        busy = true
-        cameraQueue.async {
-            let found = AtikSDK.devices()
-            Task { @MainActor in
-                self.busy = false
-                self.choices = found.map { CameraChoice(id: $0.id, name: "\($0.name)  (\($0.serial))", device: $0) } + [.simulated]
-                if let first = found.first, self.selection == "sim" || !self.choices.contains(where: { $0.id == self.selection }) {
-                    self.selection = first.id
-                }
-                self.note(found.isEmpty ? "No cameras on USB." : "Found " + found.map { "\($0.name) \($0.serial)" }.joined(separator: ", ") + ".")
-                if connectIfOne && found.count == 1 { self.connect() }
-            }
-        }
+    var status: TabStatus {
+        if lost || !connected { return .disconnected }
+        if lastError && !running { return .error }
+        return running ? .running : .idle
     }
 
+    /// The driver this tab's camera uses.
+    var driver: CameraDriver { device?.driver ?? .sim }
+
+    /// Opens the camera this tab belongs to (or the simulator).
     func connect() {
-        guard !connected, let choice = choices.first(where: { $0.id == selection }) else { return }
+        guard !connected, !busy else { return }
         busy = true
-        let scene = simScene
+        lost = false
+        lastError = false
+        let scene = simScene, dev = device
         cameraQueue.async {
             do {
-                let cam: CameraBackend = try choice.device.map { try AtikSDKCamera(device: $0) }
-                    ?? { let sim = SimulatedCamera(); sim.scene = scene; return sim }()
+                let cam: CameraBackend
+                if let dev { cam = try Devices.open(dev) } else { let sim = SimulatedCamera(); sim.scene = scene; cam = sim }
                 let g = try? cam.gainState()
                 let s = try? cam.readoutSpeed()
                 let c = try? cam.cooling()
                 let caps = cam.capabilities()
                 let adv = cam.advanced()
+                var applied: CameraSettings?
+                if let k = caps.chameleon, let held = try? cam.settings() {
+                    // Saved settings, kept inside what the camera accepts; the pixel format is Mono16 on the first run.
+                    var want = held
+                    let d = self.defaults
+                    if let v = d.object(forKey: "ch.gain") as? Double { want.gain = v }
+                    want.pixelFormat = d.string(forKey: "ch.format") ?? (k.pixelFormats.contains("Mono16") ? "Mono16" : held.pixelFormat)
+                    if !k.pixelFormats.contains(want.pixelFormat) { want.pixelFormat = k.pixelFormats.last ?? held.pixelFormat }
+                    if let v = d.object(forKey: "ch.black") as? Double { want.blackLevel = v }
+                    want.frameRate = d.object(forKey: "ch.rate") as? Double ?? 0
+                    want.reverseX = d.object(forKey: "ch.mirrorX") as? Bool ?? false
+                    want.reverseY = d.object(forKey: "ch.mirrorY") as? Bool ?? false
+                    want.binSum = d.object(forKey: "ch.binSum") as? Bool ?? false
+                    applied = try? cam.apply(want)
+                }
+                let temp = cam.deviceTemperature()
                 self.camera = cam
                 let p = cam.properties
                 Task { @MainActor in
@@ -362,50 +413,89 @@ final class CameraModel: ObservableObject {
                     self.cooling = c
                     self.caps = caps
                     self.advanced = adv
-                    if let c { self.coolerPower = c.level }
-                    if self.subframe.width > p.width || self.subframe.height > p.height ||
-                       (self.subframe.x == 0 && self.subframe.y == 0 && self.subframe.width == 1024 && self.subframe.height == 1024) {
-                        self.subframe = Subframe(x: (p.width - 1024) / 2, y: (p.height - 1024) / 2, width: 1024, height: 1024)
+                    self.chamCaps = caps.chameleon
+                    if let applied { self.cham = applied }
+                    self.deviceTemp = temp
+                    if let k = caps.chameleon {
+                        self.exposure = min(max(self.exposure, k.exposureMin), k.exposureMax)
+                        self.bin = min(max(self.bin, 1), k.maxBin)
+                        if !p.superSpeed {
+                            self.note("The camera is on a \(p.linkSpeed) USB link, not SuperSpeed. Use a USB 3 cable and port: the frame rate is limited to a fraction of the camera's maximum.", error: true)
+                        }
                     }
                     if let c, c.on { self.note("Cooler is already on.") }
+                    if self.subframe.width > p.width || self.subframe.height > p.height ||
+                       (self.subframe.x == 0 && self.subframe.y == 0 && self.subframe.width == 1024 && self.subframe.height == 1024) {
+                        let w = min(1024, p.width), h = min(1024, p.height)
+                        self.subframe = Subframe(x: (p.width - w) / 2, y: (p.height - h) / 2, width: w, height: h)
+                    }
+                    self.title = Self.shortTitle(p, fallback: self.title)
                     self.note("Connected to \(p.model), \(p.width) × \(p.height).")
                     self.startStatusTimer()
                 }
             } catch {
                 Task { @MainActor in
                     self.busy = false
+                    self.lastError = true
                     self.note("Could not connect: \(error.localizedDescription)", error: true)
                 }
             }
         }
     }
 
+    /// A tab title: the model without its family prefix, and the end of the serial number.
+    static func shortTitle(_ p: CameraProperties, fallback: String) -> String {
+        if p.driver == .sim { return fallback }
+        var m = p.model.replacingOccurrences(of: "Chameleon3 ", with: "").replacingOccurrences(of: "Atik ", with: "")
+        if m.isEmpty { m = fallback }
+        let sn = p.serial.count > 6 ? "…" + p.serial.suffix(6) : p.serial
+        return sn.isEmpty ? m : "\(m) · \(sn)"
+    }
+
     func disconnect() {
         guard connected else { return }
         stop()
-        statusTimer?.invalidate(); statusTimer = nil
-        connected = false
-        props = nil; cooling = nil; gain = nil; speed = nil; caps = nil; advanced = nil
-        cameraQueue.async {
-            self.camera?.close()
-            self.camera = nil
-        }
+        releaseCamera()
         note("Disconnected.")
     }
 
-    /// Closes the camera synchronously, for quitting.
+    private func releaseCamera() {
+        statusTimer?.invalidate(); statusTimer = nil
+        connected = false
+        props = nil; cooling = nil; gain = nil; speed = nil; caps = nil; advanced = nil; chamCaps = nil
+        deviceTemp = nil; fps = nil
+        let cam = camera
+        camera = nil
+        cameraQueue.async { cam?.close() }
+    }
+
+    /// The camera stopped answering or was unplugged: the tab stays, marked disconnected, and takes the camera
+    /// back when it reappears.
+    func markLost(_ why: String) {
+        guard connected, !lost else { return }
+        if running { stop() }
+        lost = true
+        releaseCamera()
+        note("\(why) Plug it in again and the tab reconnects.", error: true)
+    }
+
+    /// Closes the camera and stops every timer, as a tab is closed or the app quits.
     func shutdown(warm: Bool) {
         statusTimer?.invalidate()
         pollTimer?.invalidate()
+        nextFrameWork?.cancel()
+        runID += 1
+        let cam = camera
+        camera = nil
         cameraQueue.sync {
-            if let cam = camera {
+            if let cam {
+                cam.stopLive()
                 cam.abort()
                 if warm { try? cam.warmUp() }
                 cam.close()
             }
-            camera = nil
-            AtikSDK.shutdown()
         }
+        connected = false
     }
 
     private func onCamera(_ what: String, _ work: @escaping (CameraBackend) throws -> Void, then: (@MainActor () -> Void)? = nil) {
@@ -424,8 +514,8 @@ final class CameraModel: ObservableObject {
 
     private func startStatusTimer() {
         statusTimer?.invalidate()
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            Task { @MainActor in self.refreshStatus() }
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshStatus() }
         }
         refreshStatus()
     }
@@ -436,6 +526,18 @@ final class CameraModel: ObservableObject {
         guard connected else { return }
         cameraQueue.async {
             guard let cam = self.camera else { return }
+            if cam.properties.driver == .aravis {
+                let alive = cam.isAlive()
+                let t = alive ? cam.deviceTemperature() : nil
+                Task { @MainActor in
+                    guard self.connected else { return }
+                    if alive { self.statusFailures = 0; self.deviceTemp = t } else {
+                        self.statusFailures += 1
+                        if self.statusFailures >= 2 { self.markLost("The camera stopped answering.") }
+                    }
+                }
+                return
+            }
             let result = Result { try cam.cooling() }
             Task { @MainActor in
                 switch result {
@@ -446,6 +548,7 @@ final class CameraModel: ObservableObject {
                     self.statusFailures += 1
                     if self.statusFailures == 3 {
                         self.note("Camera is not answering (\(e.localizedDescription)). Check the USB cable and 12 V supply.", error: true)
+                        if !self.isSimulated { self.markLost("The camera stopped answering.") }
                     }
                 }
             }
@@ -492,6 +595,41 @@ final class CameraModel: ObservableObject {
         onCamera("Readout speed", { try $0.setReadoutSpeed(s) }) { self.speed = s; self.note("Readout speed \(s.short).") }
     }
 
+    // MARK: - Chameleon settings
+
+    private var chamApplyPending = false
+
+    /// Changes the Chameleon's gain, black level, pixel format, frame-rate limit, mirroring or binning mode. Edits
+    /// that arrive together (a slider drag) go to the camera as one call, and the camera's rounded values come back.
+    func setChameleon(_ edit: (inout CameraSettings) -> Void) {
+        edit(&cham)
+        let d = defaults
+        d.set(cham.gain, forKey: "ch.gain"); d.set(cham.pixelFormat, forKey: "ch.format"); d.set(cham.blackLevel, forKey: "ch.black")
+        d.set(cham.frameRate, forKey: "ch.rate"); d.set(cham.reverseX, forKey: "ch.mirrorX"); d.set(cham.reverseY, forKey: "ch.mirrorY")
+        d.set(cham.binSum, forKey: "ch.binSum")
+        guard !chamApplyPending else { return }
+        chamApplyPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            self.chamApplyPending = false
+            let want = self.cham
+            self.cameraQueue.async {
+                guard let cam = self.camera else { return }
+                do {
+                    let back = try cam.apply(want)
+                    Task { @MainActor in self.cham = back }
+                } catch {
+                    Task { @MainActor in self.note("Camera setting: \(error.localizedDescription)", error: true) }
+                }
+            }
+        }
+    }
+
+    /// A new exposure time during a live stream.
+    private func setLiveExposure() {
+        let e = exposure
+        onCamera("Exposure", { _ = try $0.setLiveExposure(e) })
+    }
+
     // MARK: - Other camera settings
 
     func refreshAdvanced() {
@@ -522,14 +660,99 @@ final class CameraModel: ObservableObject {
     func expose(loop: Bool = false) {
         guard canExpose else { return }
         NSApp.keyWindow?.makeFirstResponder(nil)          // end typing, so a field shows the value used
-        if exposure < Self.minExposure { exposure = Self.minExposure }
+        if exposure < minExposure { exposure = minExposure }
         looping = loop
         running = true
         stopRequested = false
         runID += 1
         sequenceDone = 0
         sequenceTotal = loop ? 0 : max(1, count)
-        beginNext()
+        liveActive = loop && props?.driver == .aravis
+        fps = nil
+        fpsMarks = []
+        if liveActive { beginLive() } else { beginNext() }
+    }
+
+    // MARK: - Live stream (Loop on a camera that streams)
+
+    /// True while a live stream runs: Loop on a Chameleon. Frames are pulled one at a time from the camera queue, so a
+    /// stop or a change of exposure gets its turn between pulls.
+    private(set) var liveActive = false
+    private var fpsMarks: [Date] = []
+
+    private func beginLive() {
+        let secs = max(exposure, minExposure)
+        let sub = useSubframe ? clampedSubframe() : nil
+        let b = props?.driver == .aravis ? bin : 1
+        exposureSettings = (kind: .light, exposure: secs, bin: b, sub: sub)
+        let id = runID
+        progress = ExposureProgress(phase: .exposing, remaining: secs)
+        exposureStarted = Date()
+        cameraQueue.async {
+            guard let cam = self.camera else { return }
+            do {
+                try cam.startLive(exposure: secs, bin: b, subframe: sub)
+                Task { @MainActor in self.pullLive(id) }
+            } catch {
+                Task { @MainActor in
+                    guard self.runID == id else { return }
+                    self.note("Live stream: \(error.localizedDescription)", error: true)
+                    self.lastError = true
+                    self.finishSequence()
+                }
+            }
+        }
+    }
+
+    private func pullLive(_ id: Int) {
+        guard runID == id, running, liveActive else { return }
+        cameraQueue.async {
+            guard let cam = self.camera else { return }
+            do {
+                let f = try cam.nextFrame(timeout: 0.1)
+                Task { @MainActor in
+                    guard self.runID == id, self.running else { return }
+                    if let f { self.receivedLive(f) } else if let t = self.exposureStarted,
+                                                              Date().timeIntervalSince(t) > (self.exposureSettings?.exposure ?? 0) + 60 {
+                        self.note("The camera sent no frame for 60 s.", error: true)
+                        self.lastError = true
+                        self.stop()
+                        return
+                    }
+                    self.pullLive(id)
+                }
+            } catch {
+                Task { @MainActor in
+                    guard self.runID == id else { return }
+                    self.note("Live stream: \(error.localizedDescription)", error: true)
+                    self.lastError = true
+                    self.stop()
+                    if !self.isSimulated { self.refreshStatus() }
+                }
+            }
+        }
+    }
+
+        private func receivedLive(_ f: Frame) {
+        frameNumber += 1
+        sequenceDone += 1
+        sourceName = ""
+        exposureStarted = Date()
+        let now = Date()
+        fpsMarks.append(now)
+        fpsMarks.removeAll { now.timeIntervalSince($0) > 2 }
+        if fpsMarks.count >= 3, let first = fpsMarks.first, now.timeIntervalSince(first) > 0 {
+            fps = Double(fpsMarks.count - 1) / now.timeIntervalSince(first)
+        }
+        var g = f
+        g.deviceTemperature = deviceTemp
+        show(g)
+        if frameNumber == 1 || frameNumber % 100 == 0 {
+            let s = stats ?? ImageStats.compute(g)
+            note(String(format: "Live frame %d: %g s, median %.0f, max %d%@.", frameNumber, g.exposure, s.median, s.max,
+                        s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
+        }
+        if autosave { if bgModel == .off { save(g) } else { if saveFormat.writesFITS { save(g, only: .fits) }; if saveFormat.writesPNG { autosaveWaiting = true } } }
     }
 
     func stop() {
@@ -538,12 +761,14 @@ final class CameraModel: ObservableObject {
         runID += 1
         nextFrameWork?.cancel()
         pollTimer?.invalidate(); pollTimer = nil
-        onCamera("Abort", { $0.abort() })
+        liveActive = false
+        onCamera("Abort", { $0.stopLive(); $0.abort() })
         finishSequence("Stopped.")
     }
 
     private func finishSequence(_ message: String? = nil) {
         running = false
+        liveActive = false
         looping = false
         finishing = false
         exposureStarted = nil
@@ -554,9 +779,9 @@ final class CameraModel: ObservableObject {
 
     private func beginNext() {
         guard running, !stopRequested else { return }
-        let secs = max(exposure, Self.minExposure)
+        let secs = max(exposure, minExposure)
         let sub = useSubframe ? clampedSubframe() : nil
-        let settings = (kind: FrameKind.light, exposure: secs, bin: 1, sub: sub)   // Apx cameras bin only in software
+        let settings = (kind: FrameKind.light, exposure: secs, bin: props?.driver == .aravis ? bin : 1, sub: sub)   // Apx cameras bin only in software
         exposureSettings = settings
         finishing = false
         pollErrors = 0
@@ -575,6 +800,7 @@ final class CameraModel: ObservableObject {
                 Task { @MainActor in
                     guard self.runID == id else { return }
                     self.note("Exposure: \(error.localizedDescription)", error: true)
+                    self.lastError = true
                     self.finishSequence()
                 }
             }
@@ -612,7 +838,9 @@ final class CameraModel: ObservableObject {
                 if self.pollErrors >= 30 || overdue {
                     self.note(overdue ? "The camera sent no frame within 60 s of the exposure's end." :
                                         "The camera stopped answering.", error: true)
+                    self.lastError = true
                     self.stop()
+                    if !self.isSimulated { self.refreshStatus() }
                 }
             }
         }
@@ -631,12 +859,14 @@ final class CameraModel: ObservableObject {
                 f.gain = try? cam.gainState()
                 f.speed = try? cam.readoutSpeed()
                 f.temperature = temp
+                
                 f.start = started
                 Task { @MainActor in if self.runID == id { self.received(f) } }
             } catch {
                 Task { @MainActor in
                     guard self.runID == id else { return }
                     self.note("Readout: \(error.localizedDescription)", error: true)
+                    self.lastError = true
                     self.finishSequence()
                 }
             }
@@ -644,6 +874,9 @@ final class CameraModel: ObservableObject {
     }
 
     private func received(_ f: Frame) {
+        lastError = false
+        var f = f
+        f.deviceTemperature = deviceTemp
         frameNumber += 1
         sequenceDone += 1
         sourceName = ""
@@ -990,6 +1223,8 @@ final class CameraModel: ObservableObject {
             filePixelMicrons = num("XPIXSZ").map { $0 / Double(f.binX) }
             if let k = r.header["IMAGETYP"]?.trimmingCharacters(in: CharacterSet(charactersIn: "' ")).lowercased(),
                let kind = FrameKind(rawValue: k) { f.kind = kind }
+            f.bitDepth = min(max(int("BITDEPTH", 16), 1), 16)
+            f.pixelFormat = text("PIXFMT") ?? ""
             show(f)
             sourceName = url.lastPathComponent
             note("Opened \(url.lastPathComponent)\(r.header["RESCALED"] == nil ? "" : ", with the values rescaled to 0–65535").")
