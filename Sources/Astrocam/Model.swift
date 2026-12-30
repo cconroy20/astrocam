@@ -87,7 +87,7 @@ struct DisplayImage {
 final class CameraModel: ObservableObject {
     // Camera
     /// The camera this tab belongs to: nil for the simulator.
-    let device: DeviceInfo?
+    private(set) var device: DeviceInfo?
     let id = UUID()
     let tabKey: String
     @Published private(set) var title: String
@@ -283,7 +283,7 @@ final class CameraModel: ObservableObject {
     @Published private(set) var sourceName = ""          // the file shown, when one was opened
 
     // Saving
-    @Published var autosave: Bool { didSet { defaults.set(autosave, forKey: "autosave") } }
+    @Published var autosave: Bool { didSet { defaults.set(autosave, forKey: "autosave"); if autosave { autosaveBroken = false } } }
     @Published var saveFormat: SaveFormat { didSet { defaults.set(saveFormat.rawValue, forKey: "saveFormat") } }
     @Published var saveFolder: URL { didSet { defaults.set(saveFolder.path, forKey: "saveFolder") } }
     @Published var nightFolders: Bool { didSet { defaults.set(nightFolders, forKey: "nightFolders") } }
@@ -296,7 +296,10 @@ final class CameraModel: ObservableObject {
     private let defaults: Prefs
     private let cameraQueue: DispatchQueue            // every call into this camera runs here, and only here
     private let imageQueue: DispatchQueue
-    private var camera: CameraBackend?                    // touched only on cameraQueue after connect
+    nonisolated private let holder = CameraHolder()
+    /// The open camera. Read only on cameraQueue. Main never calls into it, except `cancel()` through `holder`.
+    nonisolated private var camera: CameraBackend? { holder.camera }
+    private var closed = false                            // the tab was closed: no connect, no timers
     private var statusTimer: Timer?
     private var pollTimer: Timer?
     private var finishing = false
@@ -313,6 +316,11 @@ final class CameraModel: ObservableObject {
     private var shownRawSerial = 0                        // the raw frame the shown frame came from
     private var processing = false
     private var processPending = false
+    private var autosaveInFlight = 0                      // autosaves queued or writing; at most `maxAutosaves`
+    private var autosaveSkipped = 0                       // frames skipped this run because the disk fell behind
+    private var autosaveBroken = false                    // a write failed; autosave stays off until switched on again
+    private static let maxAutosaves = 2
+    private var adoptHooks: [Int: (Stats) -> Void] = [:]  // run when the frame with this serial reaches the screen
     private var autosaveWaiting = false                   // a new frame waits for its background removal before saving
     /// True while the background of a frame is being measured.
     @Published private(set) var processingBackground = false
@@ -375,8 +383,10 @@ final class CameraModel: ObservableObject {
     var driver: CameraDriver { device?.driver ?? .sim }
 
     /// Opens the camera this tab belongs to (or the simulator).
-    func connect() {
-        guard !connected, !busy else { return }
+    /// `fresh` is the camera's entry from the latest scan, so a reconnect never uses a stale driver index.
+    func connect(with fresh: DeviceInfo? = nil) {
+        guard !connected, !busy, !closed else { return }
+        if let fresh, fresh.id == device?.id { device = fresh }
         busy = true
         lost = false
         lastError = false
@@ -385,6 +395,9 @@ final class CameraModel: ObservableObject {
             do {
                 let cam: CameraBackend
                 if let dev { cam = try Devices.open(dev) } else { let sim = SimulatedCamera(); sim.scene = scene; cam = sim }
+                // The tab was closed while the camera opened: close it again at once. Otherwise cancel() can reach it.
+                guard self.holder.install(cam) else { Devices.close(cam); return }
+                if let sim = cam as? SimulatedCamera, !sim.simulateOpen() { _ = self.holder.take(); Devices.close(cam); return }
                 let g = try? cam.gainState()
                 let s = try? cam.readoutSpeed()
                 let c = try? cam.cooling()
@@ -410,9 +423,9 @@ final class CameraModel: ObservableObject {
                 }
                 let g2 = caps.zwo != nil ? try? cam.gainState() : g
                 let temp = cam.deviceTemperature()
-                self.camera = cam
                 let p = cam.properties
                 Task { @MainActor in
+                    guard !self.closed else { return }
                     self.busy = false
                     self.connected = true
                     self.props = p
@@ -449,6 +462,7 @@ final class CameraModel: ObservableObject {
                 }
             } catch {
                 Task { @MainActor in
+                    guard !self.closed else { return }
                     self.busy = false
                     self.lastError = true
                     self.note("Could not connect: \(error.localizedDescription)", error: true)
@@ -478,9 +492,20 @@ final class CameraModel: ObservableObject {
         connected = false
         props = nil; cooling = nil; gain = nil; speed = nil; caps = nil; advanced = nil; chamCaps = nil
         deviceTemp = nil; fps = nil
-        let cam = camera
-        camera = nil
-        cameraQueue.async { cam?.close() }
+        let cam = holder.take().map(CameraRef.init)
+        cam?.cam.cancel()
+        cameraQueue.async { if let cam { Self.teardown(cam.cam, warm: false) } }
+    }
+
+    /// Ends whatever the camera does and closes it. Runs on the camera queue.
+    nonisolated private static func teardown(_ cam: CameraBackend, warm: Bool) {
+        cam.stopLive()
+        cam.abort()
+        if warm {
+            // The ZWO ramp advances only while the app polls, so closing would strand it: switch the cooler off at once.
+            if let z = cam as? ZWOCamera { try? z.forceCoolerOff() } else { try? cam.warmUp() }
+        }
+        Devices.close(cam)
     }
 
     /// The camera stopped answering or was unplugged: the tab stays, marked disconnected, and takes the camera
@@ -493,23 +518,27 @@ final class CameraModel: ObservableObject {
         note("\(why) Plug it in again and the tab reconnects.", error: true)
     }
 
-    /// Closes the camera and stops every timer, as a tab is closed or the app quits.
-    func shutdown(warm: Bool) {
+    /// Stops every timer and closes the camera, as a tab is closed or the app quits. Returns at once: the camera
+    /// is told to cancel whatever blocks, then closes on its own queue. The group finishes when the camera is closed.
+    @discardableResult
+    func shutdown(warm: Bool) -> DispatchGroup {
+        closed = true
+        holder.markClosed()
         statusTimer?.invalidate()
         pollTimer?.invalidate()
         nextFrameWork?.cancel()
         runID += 1
-        let cam = camera
-        camera = nil
-        cameraQueue.sync {
-            if let cam {
-                cam.stopLive()
-                cam.abort()
-                if warm { try? cam.warmUp() }
-                cam.close()
-            }
+        let cam = holder.take().map(CameraRef.init)
+        cam?.cam.cancel()
+        let group = DispatchGroup()
+        group.enter()
+        cameraQueue.async {
+            if let cam { Self.teardown(cam.cam, warm: warm) }
+            group.leave()
         }
         connected = false
+        running = false
+        return group
     }
 
     private func onCamera(_ what: String, _ work: @escaping (CameraBackend) throws -> Void, then: (@MainActor () -> Void)? = nil) {
@@ -540,9 +569,12 @@ final class CameraModel: ObservableObject {
         guard connected else { return }
         cameraQueue.async {
             guard let cam = self.camera else { return }
-            if cam.properties.driver == .aravis {
-                let alive = cam.isAlive()
-                let t = alive ? cam.deviceTemperature() : nil
+            let driver = cam.properties.driver
+            if driver == .aravis {
+                let (alive, t) = DriverLock.withLock(driver) { () -> (Bool, Double?) in
+                    let a = cam.isAlive()
+                    return (a, a ? cam.deviceTemperature() : nil)
+                }
                 Task { @MainActor in
                     guard self.connected else { return }
                     if alive { self.statusFailures = 0; self.deviceTemp = t } else {
@@ -552,7 +584,11 @@ final class CameraModel: ObservableObject {
                 }
                 return
             }
-            let result = Result { try cam.cooling() }
+            let result = DriverLock.withLock(driver) { Result { () -> CoolingInfo in
+                var c = try cam.cooling()
+                if c.on, c.setpoint == nil { c.setpoint = (cam as? ZWOCamera)?.appliedSetpoint }
+                return c
+            } }
             Task { @MainActor in
                 switch result {
                 case .success(let c):
@@ -571,7 +607,20 @@ final class CameraModel: ObservableObject {
 
     func startCooling() {
         let sp = setpoint
-        onCamera("Cooling", { try $0.setCooling(sp) }) { self.note(String(format: "Cooling to %.1f °C.", sp)); self.refreshStatus() }
+        // A camera clamps and rounds the target; the field and the note show what it holds.
+        cameraQueue.async {
+            guard let cam = self.camera else { return }
+            do {
+                try cam.setCooling(sp)
+                let applied = (cam as? ZWOCamera)?.appliedSetpoint ?? sp
+                Task { @MainActor in
+                    if applied != self.setpoint { self.setpoint = applied }
+                    self.note(String(format: "Cooling to %.1f °C.", applied)); self.refreshStatus()
+                }
+            } catch {
+                Task { @MainActor in self.note("Cooling: \(error.localizedDescription)", error: true) }
+            }
+        }
     }
 
     func warmUp() {
@@ -683,6 +732,7 @@ final class CameraModel: ObservableObject {
         running = true
         stopRequested = false
         runID += 1
+        autosaveSkipped = 0
         sequenceDone = 0
         sequenceTotal = loop ? 0 : max(1, count)
         liveActive = loop && (cameraStreams)
@@ -764,13 +814,13 @@ final class CameraModel: ObservableObject {
         }
         var g = f
         g.deviceTemperature = deviceTemp
-        show(g)
-        if frameNumber == 1 || frameNumber % 100 == 0 {
-            let s = stats ?? ImageStats.compute(g)
-            note(String(format: "Live frame %d: %g s, median %.0f, max %d%@.", frameNumber, g.exposure, s.median, s.max,
-                        s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
-        }
-        if autosave { if bgModel == .off { save(g) } else { if saveFormat.writesFITS { save(g, only: .fits) }; if saveFormat.writesPNG { autosaveWaiting = true } } }
+        let n = frameNumber, exp = g.exposure
+        let logIt = frameNumber == 1 || frameNumber % 100 == 0
+        show(g, then: logIt ? { s in
+            self.note(String(format: "Live frame %d: %g s, median %.0f, max %d%@.", n, exp, s.median, s.max,
+                             s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
+        } : nil)
+        autosaveFrame(g)
     }
 
     func stop() {
@@ -780,6 +830,7 @@ final class CameraModel: ObservableObject {
         nextFrameWork?.cancel()
         pollTimer?.invalidate(); pollTimer = nil
         liveActive = false
+        holder.cancel()                                   // cuts short a blocked wait, so the abort below is not stuck behind it
         onCamera("Abort", { $0.stopLive(); $0.abort() })
         finishSequence("Stopped.")
     }
@@ -793,6 +844,10 @@ final class CameraModel: ObservableObject {
         progress = ExposureProgress()
         pollTimer?.invalidate(); pollTimer = nil
         if let message { note(message) }
+        if autosaveSkipped > 0 {
+            note("Autosave skipped \(autosaveSkipped) frames in this run: the disk could not keep up with the camera.", error: true)
+            autosaveSkipped = 0
+        }
     }
 
     private func beginNext() {
@@ -898,18 +953,13 @@ final class CameraModel: ObservableObject {
         frameNumber += 1
         sequenceDone += 1
         sourceName = ""
-        show(f)
-        // With background removal off, show() has measured this frame already.
-        let s = bgModel == .off ? (stats ?? ImageStats.compute(f)) : ImageStats.compute(f)
-        note(String(format: "Frame %d: %g s, median %.0f, max %d%@.", frameNumber, f.exposure,
-                    s.median, s.max, s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
-        if autosave {
-            // A PNG shows the frame as displayed, so the PNG waits for the background removal.
-            if bgModel == .off { save(f) } else {
-                if saveFormat.writesFITS { save(f, only: .fits) }
-                if saveFormat.writesPNG { autosaveWaiting = true }
-            }
-        }
+        let n = frameNumber, exp = f.exposure
+        // The log line waits for the statistics, which are measured off the main thread.
+        show(f, then: { s in
+            self.note(String(format: "Frame %d: %g s, median %.0f, max %d%@.", n, exp,
+                             s.median, s.max, s.saturated > 0 ? ", \(s.saturated) saturated" : ""))
+        })
+        autosaveFrame(f)
         let more = looping || sequenceDone < sequenceTotal
         if more && !stopRequested {
             progress = ExposureProgress(phase: .waiting)
@@ -926,9 +976,10 @@ final class CameraModel: ObservableObject {
 
     /// Shows a frame: statistics, levels, the stretched image, the box statistics and the star. With
     /// background removal on, the removal runs on a worker queue and the frame appears when it is done.
-    func show(_ raw: Frame) {
+    func show(_ raw: Frame, then: ((Stats) -> Void)? = nil) {
         rawFrame = raw
         rawSerial += 1
+        if let then { adoptHooks[rawSerial] = then }
         process()
     }
 
@@ -939,27 +990,27 @@ final class CameraModel: ObservableObject {
     /// one, so dragging a setting never builds a backlog.
     private func process() {
         guard let raw = rawFrame else { return }
-        guard bgModel != .off else {
-            bgSummary = nil
-            processingBackground = false
-            adopt(raw, stats: ImageStats.compute(raw), from: rawSerial)
-            return
-        }
         if processing { processPending = true; return }
         processing = true
         processPending = false
-        processingBackground = true
+        processingBackground = bgModel != .off
         let serial = rawSerial
         let model = bgModel, box = Int(bgBox), filter = bgFilter, showModel = bgShowModel
         processQueue.async {
-            var est = Background.estimate(raw, model: model, box: box, filter: filter)
-            let out = showModel ? Background.modelFrame(raw, est) : Background.subtract(raw, est)
-            est.map = []
+            // With background removal off only the statistics are measured, so the main thread never waits on them.
+            var est: BackgroundEstimate?
+            let out: Frame
+            if model == .off { out = raw } else {
+                var e = Background.estimate(raw, model: model, box: box, filter: filter)
+                out = showModel ? Background.modelFrame(raw, e) : Background.subtract(raw, e)
+                e.map = []
+                est = e
+            }
             let s = ImageStats.compute(out)
             Task { @MainActor in
                 self.processing = false
                 // A newer frame or a change of settings supersedes this result.
-                if !self.processPending && self.rawSerial == serial && self.bgModel != .off {
+                if !self.processPending && self.rawSerial == serial && self.bgModel == model {
                     self.processingBackground = false
                     self.bgSummary = est
                     self.adopt(out, stats: s, from: serial)
@@ -995,7 +1046,8 @@ final class CameraModel: ObservableObject {
         updateBoxStats()
         remeasureStar(resetHistory: false, replaceLast: sameRaw && !sizeChanged)
         if sizeChanged { fitRequest += 1 }
-        if autosaveWaiting, !sameRaw { autosaveWaiting = false; save(rawFrame, only: .png) }
+        if autosaveWaiting, !sameRaw { autosaveWaiting = false; save(rawFrame, only: .png, auto: true) }
+        for k in adoptHooks.keys where k <= serial { adoptHooks.removeValue(forKey: k)?(s) }
     }
 
     /// Back to the plain view: Astro levels that adapt to each frame, linear stretch, gray, no smoothing.
@@ -1171,8 +1223,21 @@ final class CameraModel: ObservableObject {
     /// Saves a frame in the chosen formats, or as the one file named by `url`, whose extension sets the format.
     /// A PNG takes the display settings at the moment of the call, so a new frame saved on arrival uses the
     /// levels set for that frame.
-    func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil) {
+    /// Saves a new frame when autosave is on. A PNG shows the frame as displayed, so it waits for the frame to
+    /// reach the screen (and its background removal).
+    private func autosaveFrame(_ f: Frame) {
+        guard autosave, !autosaveBroken else { return }
+        if saveFormat.writesFITS { save(f, only: .fits, auto: true) }
+        if saveFormat.writesPNG { autosaveWaiting = true }
+    }
+
+    func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false) {
         guard let f = f ?? rawFrame else { return }
+        if auto {
+            guard !autosaveBroken else { return }
+            if autosaveInFlight >= Self.maxAutosaves { autosaveSkipped += 1; return }
+            autosaveInFlight += 1
+        }
         // The PNG shows the frame as displayed, background removal included.
         let shown = rawFrame?.start == f.start && shownRawSerial == rawSerial ? (frame ?? f) : f
         let base = folder(for: f).appendingPathComponent(fileName(for: f))
@@ -1192,7 +1257,8 @@ final class CameraModel: ObservableObject {
         imageQueue.async {
             let image = wantsPNG ? Render.image(Smooth.apply(shown, filter: filter, size: size), width: f.width, height: f.height,
                                                 black: b, white: w, stretch: st, invert: inv, histogram: hist, map: map) : nil
-            for target in targets {
+            var failed = false
+            for target in targets where !failed {
                 do {
                     if target.pathExtension.lowercased() == "png" {
                         try Self.writePNG(image, to: target)
@@ -1201,9 +1267,21 @@ final class CameraModel: ObservableObject {
                     }
                     Task { @MainActor in self.lastSaved = target; self.note("Saved \(target.lastPathComponent).") }
                 } catch {
-                    Task { @MainActor in self.note("Save failed: \(error.localizedDescription)", error: true) }
+                    failed = true
+                    Task { @MainActor in
+                        if auto {
+                            if !self.autosaveBroken {
+                                self.autosave = false
+                                self.autosaveBroken = true
+                                self.note("Autosave stopped: \(error.localizedDescription) Check the save folder and the free disk space, then switch Autosave on again.", error: true)
+                            }
+                        } else {
+                            self.note("Save failed: \(error.localizedDescription)", error: true)
+                        }
+                    }
                 }
             }
+            if auto { Task { @MainActor in self.autosaveInFlight -= 1 } }
         }
     }
 
@@ -1279,3 +1357,28 @@ final class CameraModel: ObservableObject {
         }
     }
 }
+
+
+/// Holds a tab's open camera. The camera is used only on the tab's camera queue; main reaches it only through
+/// `cancel()`, which is thread-safe. `closed` is set when the tab closes, so a camera that finishes opening
+/// afterward is closed at once instead of leaking.
+final class CameraHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cam: CameraBackend?
+    private var isClosed = false
+
+    var camera: CameraBackend? { lock.lock(); defer { lock.unlock() }; return cam }
+    /// False when the tab is already closed; the caller must then close the camera itself.
+    func install(_ c: CameraBackend) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if isClosed { return false }
+        cam = c
+        return true
+    }
+    func take() -> CameraBackend? { lock.lock(); defer { lock.unlock() }; let c = cam; cam = nil; return c }
+    func markClosed() { lock.lock(); isClosed = true; lock.unlock() }
+    func cancel() { camera?.cancel() }
+}
+
+/// Hands a camera to its own queue. The camera is then used on that queue only.
+struct CameraRef: @unchecked Sendable { let cam: CameraBackend }

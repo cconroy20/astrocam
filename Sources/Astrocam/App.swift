@@ -22,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let alert = NSAlert()
             alert.messageText = cooled.count == 1 ? "The cooler is on." : "\(cooled.count) coolers are on."
-            alert.informativeText = "Warm Up and Quit tells the camera to ramp the cooler down. The camera does this itself after the app quits, as long as it keeps its 12 V supply."
+            alert.informativeText = "Warm Up and Quit tells an Atik camera to ramp the cooler down; it does this itself after the app quits, as long as it keeps its 12 V supply. A ZWO camera has no ramp that survives quitting, so its cooler is switched off at once. To ramp a ZWO down gently, cancel and use Warm Up on its tab first."
             alert.addButton(withTitle: "Warm Up and Quit")
             alert.addButton(withTitle: "Quit, Leave Cooler On")
             alert.addButton(withTitle: "Cancel")
@@ -30,6 +30,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .alertFirstButtonReturn: sessions.shutdownAll(warm: true); return .terminateNow
             case .alertSecondButtonReturn: sessions.shutdownAll(warm: false); return .terminateNow
             default: return .terminateCancel
+            }
+        }
+    }
+
+    /// ASTRO_TEST=closeconnect|closeexposure|quitloop (with ASTRO_SIM_OPEN or ASTRO_SIM_SLOW seconds): closes a tab
+    /// while its simulator connects, closes one during a long exposure, or quits during a loop, and prints how long
+    /// the main thread was held and how many simulated cameras stay open.
+    private func runShutdownTest(_ what: String) {
+        func after(_ s: Double, _ f: @escaping @MainActor () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + s) { MainActor.assumeIsolated { f() } }
+        }
+        func report(_ t0: Date, _ label: String) {
+            print(String(format: "%@: main thread held %.3f s", label, Date().timeIntervalSince(t0)))
+            fflush(stdout)
+        }
+        let m = sessions.openSimulator()
+        switch what {
+        case "closeconnect":
+            after(0.5) {
+                let t0 = Date(); self.sessions.close(m); report(t0, "close during connect")
+                after(1.0) { print("open simulated cameras after 1 s: \(SimulatedCamera.openCount), tabs \(self.sessions.tabs.count)"); fflush(stdout); exit(0) }
+            }
+        case "closeexposure":
+            after(1.0) { m.exposure = 0.1; m.expose() }
+            after(3.0) {
+                let t0 = Date(); self.sessions.close(m); report(t0, "close during exposure")
+                after(1.0) { print("open simulated cameras after 1 s: \(SimulatedCamera.openCount)"); fflush(stdout); exit(0) }
+            }
+        default:
+            after(1.0) { m.exposure = Double(ProcessInfo.processInfo.environment["ASTRO_TEST_EXP"] ?? "") ?? 0.1; m.expose(loop: true) }
+            after(3.0) {
+                let t0 = Date(); self.sessions.shutdownAll(warm: false); report(t0, "quit during loop")
+                print("open simulated cameras after quit: \(SimulatedCamera.openCount)"); fflush(stdout); exit(0)
             }
         }
     }
@@ -42,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// in front. ASTRO_TAB=N brings tab N (from 0) to the front before the snapshot.
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
+        if let t = env["ASTRO_TEST"] { MainActor.assumeIsolated { runShutdownTest(t) }; return }
         MainActor.assumeIsolated {
             let looping = env["ASTRO_LOOP"] != nil
             func startFrames(_ m: CameraModel, _ exposure: Double?) {

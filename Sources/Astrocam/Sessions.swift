@@ -22,6 +22,12 @@ final class Sessions: ObservableObject {
     private static let lastKey = "lastCamera"
 
     private var scanning = false
+    private var shuttingDown = false
+    private var lastScan = Date.distantPast
+    private let scanGroup = DispatchGroup()               // enters while a scan runs on scanQueue
+    private var closing: [DispatchGroup] = []             // cameras of closed tabs still closing
+    /// Seconds between scans while every tab's camera is present; a missing camera is looked for every 2 s.
+    private static let quietInterval = 5.0
     private var timer: Timer?
     private var closedByUser = Set<String>()          // devices whose tab was closed; not reopened until unplugged
     private var autoOpened = 0
@@ -42,17 +48,26 @@ final class Sessions: ObservableObject {
         }
     }
 
-    func rescanNow() { scan() }
+    func rescanNow() { scan(force: true) }
 
-    private func scan() {
-        guard !scanning else { return }
+    private func scan(force: Bool = false) {
+        guard !scanning, !shuttingDown else { return }
+        // With every camera present there is nothing to look for, and each scan touches the libraries' global
+        // state, so it runs less often. A missing camera (or a new tab to fill) keeps the 2 s pace for hot-plug.
+        let allPresent = !firstScan && tabs.allSatisfy { t in t.device == nil || (!t.lost && seen.contains { $0.id == t.device?.id }) }
+        if !force, allPresent, Date().timeIntervalSince(lastScan) < Self.quietInterval - 0.5 { return }
+        // A driver is not asked while one of its cameras is connecting, exposing or streaming.
         var skip = Set<CameraDriver>()
         for m in tabs where m.busy || m.running { skip.insert(m.driver) }
         scanning = true
+        lastScan = Date()
         let retry = firstScan
+        scanGroup.enter()
         scanQueue.async {
             let found = Devices.scan(retry: retry, skip: skip)
+            self.scanGroup.leave()
             Task { @MainActor in
+                guard !self.shuttingDown else { return }
                 self.scanning = false
                 self.firstScan = false
                 self.apply(found, skipped: skip)
@@ -69,7 +84,7 @@ final class Sessions: ObservableObject {
         var opened: [CameraModel] = []
         for d in found {
             if let tab = tabs.first(where: { $0.device?.id == d.id }) {
-                if tab.lost, !tab.busy { tab.connect() }              // the same camera is back: reattach to its tab
+                if tab.lost, !tab.busy { tab.connect(with: d) }       // the same camera is back: reattach, with its fresh scan entry
                 continue
             }
             guard !closedByUser.contains(d.id), autoOpened < Self.autoOpenLimit else { continue }
@@ -93,7 +108,7 @@ final class Sessions: ObservableObject {
     func openTab(_ d: DeviceInfo) -> CameraModel {
         let m = CameraModel(device: d, key: d.id, title: d.name)
         add(m)
-        m.connect()
+        if shuttingDown { m.shutdown(warm: false) } else { m.connect() }
         return m
     }
 
@@ -103,7 +118,7 @@ final class Sessions: ObservableObject {
         let m = CameraModel(device: nil, key: "sim\(simulators)", title: simulators == 1 ? "Simulator" : "Simulator \(simulators)", scene: scene)
         add(m)
         activate(m)
-        m.connect()
+        if shuttingDown { m.shutdown(warm: false) } else { m.connect() }
         return m
     }
 
@@ -116,8 +131,26 @@ final class Sessions: ObservableObject {
     /// Closing a tab disconnects only its camera.
     func close(_ m: CameraModel) {
         guard let i = tabs.firstIndex(where: { $0.id == m.id }) else { return }
+        var warm = false
+        if m.connected, m.cooling?.on == true {
+            let alert = NSAlert()
+            alert.messageText = "The cooler is on."
+            let zwo = m.driver == .zwo
+            alert.informativeText = zwo ? "A ZWO camera has no gentle ramp that survives closing, so Cooler Off and Close switches the cooler off at once. Use Warm Up on the tab first to ramp it down, then close."
+                                        : "Warm Up and Close tells the camera to ramp the cooler down. A sudden stop from deep cooling is hard on the sensor."
+            alert.addButton(withTitle: zwo ? "Cooler Off and Close" : "Warm Up and Close")
+            alert.addButton(withTitle: "Close, Leave Cooler On")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: warm = true
+            case .alertSecondButtonReturn: break
+            default: return
+            }
+        }
         if let id = m.device?.id { closedByUser.insert(id) }
-        m.shutdown(warm: false)
+        // The tab goes at once; the camera cancels what it is doing and closes on its own queue.
+        closing = closing.filter { $0.wait(timeout: .now()) != .success }
+        closing.append(m.shutdown(warm: warm))
         tabSubs[m.id] = nil
         tabs.remove(at: i)
         if activeID == m.id { activeID = tabs.isEmpty ? nil : tabs[min(i, tabs.count - 1)].id }
@@ -128,11 +161,18 @@ final class Sessions: ObservableObject {
         activate(tabs[(i + step + tabs.count) % tabs.count])
     }
 
-    /// Closes every camera, then the libraries, for quitting.
+    /// Closes every camera, then the libraries, for quitting. Every camera is told to cancel first, then each queue
+    /// is waited on for at most 5 s in all, so quitting never hangs on a camera that does not answer. The
+    /// libraries are shut down only when every camera closed and no scan runs.
     func shutdownAll(warm: Bool) {
+        shuttingDown = true
         timer?.invalidate()
-        for m in tabs { m.shutdown(warm: warm && m.cooling?.on == true) }
-        Devices.shutdown()
+        var groups = closing
+        for m in tabs { groups.append(m.shutdown(warm: warm && m.cooling?.on == true)) }
+        let deadline = DispatchTime.now() + 5
+        var clean = true
+        for g in groups + [scanGroup] where g.wait(timeout: deadline) != .success { clean = false }
+        if clean { Devices.shutdown() }
     }
 }
 
