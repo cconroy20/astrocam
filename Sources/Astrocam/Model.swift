@@ -449,7 +449,7 @@ final class CameraModel: ObservableObject {
         busy = true
         lost = false
         lastError = false
-        let scene = simScene, dev = device
+        let scene = simScene, dev = device, prefs = defaults
         cameraQueue.async {
             do {
                 let cam: CameraBackend
@@ -482,7 +482,7 @@ final class CameraModel: ObservableObject {
                 }
                 if let k = caps.zwo {
                     // The other ZWO settings come back as they were left, each only where the camera has it.
-                    let d = self.defaults
+                    let d = prefs
                     var saved: [AdvancedSetting] = []
                     if k.hasBandwidth, let v = d.object(forKey: "zwo.bandwidth") as? Int { saved.append(.zwoBandwidth(min(max(v, k.bandwidthMin ?? v), k.bandwidthMax ?? v))) }
                     if k.hasHighSpeed, let v = d.object(forKey: "zwo.highSpeed") as? Bool { saved.append(.zwoHighSpeed(v)) }
