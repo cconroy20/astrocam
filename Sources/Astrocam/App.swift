@@ -183,6 +183,9 @@ struct EmptyTabs: View {
             Text("No camera found").font(.system(size: 16.5, weight: .semibold)).foregroundStyle(Theme.text)
             Text("Plug in an Atik or Chameleon camera and a tab opens. The simulator needs no camera.")
                 .font(.system(size: 13.5)).foregroundStyle(.secondary)
+            if let note = ZWOSDK.unavailableNote {
+                Text(note).font(.system(size: 12.5)).foregroundStyle(.secondary)
+            }
             HStack {
                 Button("Open Simulator") { sessions.openSimulator() }.buttonStyle(ChipStyle(active: true))
                 Button("Scan Again") { sessions.rescanNow() }.buttonStyle(ChipStyle())
@@ -203,6 +206,7 @@ struct TabBar: View {
                     Button("\(d.name)  \(d.serial)  (\(d.driver.label))") { sessions.activate(sessions.openTab(d)) }
                 }
                 if !sessions.available.isEmpty { Divider() }
+                if let note = ZWOSDK.unavailableNote { Text(note); Divider() }
                 Button("Simulator") { sessions.openSimulator() }
                 Button("Scan Again") { sessions.rescanNow() }
             } label: {

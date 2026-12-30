@@ -58,8 +58,16 @@ public enum ZWOSDK {
     private static var cachedCount = -1
     private static var opened: [Int: (name: String, serial: String)] = [:]   // cameras this process holds, by SDK ID
 
+    /// Nil when ZWO's library loads. Otherwise a note for the user: the library is built for macOS 15 and the app
+    /// runs on macOS 14, where it may not load. Cameras from the other drivers work either way.
+    public static var unavailableNote: String? {
+        if ASILibraryLoaded() != 0 { return nil }
+        return "ZWO cameras need macOS 15 or later; the ZWO library did not load."
+    }
+
     /// "1.41.0.0"
     public static var version: String {
+        if ASILibraryLoaded() == 0 { return "not loaded" }
         guard let c = ASIGetSDKVersion() else { return "" }
         return String(cString: c).replacingOccurrences(of: ", ", with: ".").replacingOccurrences(of: ",", with: ".")
     }
