@@ -102,6 +102,17 @@ public final class AravisCamera: CameraBackend {
     private var region = Subframe(x: 0, y: 0, width: 0, height: 0)
     private var current = CameraSettings()               // the settings as last read back
     public private(set) var droppedFrames = 0
+    private let cancelLock = NSLock()
+    private var canceled = false                         // set by `cancel()` from any thread; cleared by the next begin or startLive
+    private var hasStatusSelector = false                // AcquisitionStatus (FrameTriggerWait) is readable
+    private var previousExposure = 0.0                   // the exposure time of the last trigger sent, which may still be reading out
+    private var frameFloor: UInt64?                      // frames with an id at or below this were triggered earlier
+    private var staleRisk = false                        // a retrigger may have left a second frame in flight
+    private var chunkUntrusted = false                   // the chunk values disagree with the read-back ones: use the frame status only
+    private var lastGood = Date()                        // live: when a frame last matched the settings
+    private var dead = false                             // the camera stopped answering: skip register writes when closing
+    private var aliveAt = Date.distantPast, aliveValue = true
+    private var exposureIncrement = 0.0                  // the camera's exposure step (seconds)
 
     public init(device: DeviceInfo) throws {
         Aravis.configure()
@@ -113,6 +124,21 @@ public final class AravisCamera: CameraBackend {
     }
 
     deinit { close() }
+
+    /// Thread-safe. Makes the blocking waits return promptly; cleared by the next `begin` or `startLive`.
+    public func cancel() {
+        cancelLock.lock(); canceled = true; cancelLock.unlock()
+    }
+    private var isCanceled: Bool {
+        cancelLock.lock(); defer { cancelLock.unlock() }
+        return canceled
+    }
+    private func clearCancel() {
+        cancelLock.lock(); canceled = false; cancelLock.unlock()
+    }
+    private func warnOnce(_ message: String) {
+        FileHandle.standardError.write("Aravis: \(message)\n".data(using: .utf8)!)
+    }
 
     public func close() {
         teardown()
@@ -160,6 +186,8 @@ public final class AravisCamera: CameraBackend {
         canTrigger = isFeature("TriggerMode") && isFeature("TriggerSource")
             && gtry({ arv_camera_set_string(c, "TriggerSource", "Software", $0) }) != nil
         setupChunks()
+        hasStatusSelector = isFeature("AcquisitionStatusSelector") && isFeature("AcquisitionStatus")
+        exposureIncrement = (gtry { arv_camera_get_exposure_time_increment(c, $0) } ?? 0) / 1e6
 
         readCaps()
         if properties.adcBits == 0 { properties.adcBits = 12 }       // not reported: the IMX265 is a 12-bit sensor
@@ -196,8 +224,10 @@ public final class AravisCamera: CameraBackend {
     private func matchesSettings(_ b: OpaquePointer) -> Bool? {
         let (e, g) = chunkValues(b)
         if e == nil && g == nil { return nil }
-        if let e, abs(e - readBack) > 0.01 * readBack + 5e-6 { return false }
-        if let g, caps.hasGain, abs(g - current.gain) > 0.05 { return false }
+        // The tolerance follows the camera's own exposure step, so a camera whose chunk value is rounded
+        // differently from its read-back is not taken for a stale frame.
+        if let e, abs(e - readBack) > 0.01 * readBack + max(5e-6, 2 * exposureIncrement) { return false }
+        if let g, caps.hasGain, abs(g - current.gain) > 0.1 { return false }
         return true
     }
 
@@ -207,19 +237,47 @@ public final class AravisCamera: CameraBackend {
         if on { try gcall("trigger source") { arv_camera_set_string(c, "TriggerSource", "Software", $0) } }
     }
 
-    /// Waits until the camera will accept a trigger, then sends it.
+    /// Waits until the camera will accept a trigger, then sends it. The wait is bounded by the exposure still in
+    /// progress plus its readout; it ends early on `cancel()` and throws when the camera never becomes ready.
     private func fire() throws {
         let c = try c()
-        if isFeature("AcquisitionStatusSelector") {
+        if hasStatusSelector {
             _ = gtry { arv_camera_set_string(c, "AcquisitionStatusSelector", "FrameTriggerWait", $0) }
-            let until = Date().addingTimeInterval(2 + readBack)
-            while Date() < until, (gtry { arv_camera_get_boolean(c, "AcquisitionStatus", $0) } ?? 1) == 0 {
+            let limit = max(previousExposure, readBack) + 1.5
+            let until = Date().addingTimeInterval(limit)
+            while (gtry { arv_camera_get_boolean(c, "AcquisitionStatus", $0) } ?? 1) == 0 {
+                if isCanceled { throw CameraError("canceled") }
+                if Date() >= until { throw CameraError("The camera did not become ready for the next exposure. Stop and start again, or reconnect it.") }
                 Thread.sleep(forTimeInterval: 0.001)
             }
         }
+        if isCanceled { throw CameraError("canceled") }
+        if let s = stream { drainStream(s) }
         try gcall("trigger") { arv_camera_software_trigger(c, $0) }
+        previousExposure = readBack
         expStart = Date()
         exposing = true
+    }
+
+    /// Pops every ready buffer and pushes it back, noting the newest frame id: anything at or below it was
+    /// triggered before now and is not the result of the exposure about to start.
+    private func drainStream(_ s: UnsafeMutablePointer<ArvStream>) {
+        var newest: UInt64?
+        while let old = arv_stream_try_pop_buffer(s) {
+            let id = arv_buffer_get_frame_id(old)
+            if id > 0 { newest = max(newest ?? 0, id) }          // a camera that numbers nothing gives 0
+            arv_stream_push_buffer(s, old)
+        }
+        if let n = newest { frameFloor = max(frameFloor ?? 0, n) }
+    }
+
+    /// Whether a frame's id is newer than the frames drained before the trigger. Ids that fall far below the
+    /// floor are a wraparound or a camera restart and are accepted.
+    private func isFresh(_ b: OpaquePointer) -> Bool {
+        guard let floor = frameFloor else { return true }
+        let id = arv_buffer_get_frame_id(b)
+        if id == 0 { return true }
+        return id > floor || floor - id > 1 << 31
     }
 
     private func isFeature(_ name: String) -> Bool {
@@ -285,9 +343,14 @@ public final class AravisCamera: CameraBackend {
         caps = k
     }
 
+    /// Reads one register, at most once a second: the caller may ask on every poll or frame.
     public func isAlive() -> Bool {
-        guard let c = cam else { return false }
-        return gtry { arv_camera_get_exposure_time(c, $0) } != nil
+        guard let c = cam, !dead else { return false }
+        if Date().timeIntervalSince(aliveAt) < 1 { return aliveValue }
+        aliveValue = gtry { arv_camera_get_exposure_time(c, $0) } != nil
+        aliveAt = Date()
+        if !aliveValue { dead = true }
+        return aliveValue
     }
 
     public func deviceTemperature() -> Double? {
@@ -329,6 +392,18 @@ public final class AravisCamera: CameraBackend {
         let c = try c()
         // An idle triggered acquisition is only kept for the next exposure: close it so every setting can change.
         if acquiring, triggered, !exposing, pending == nil { teardown() }
+        // These three cannot change while the sensor runs. Say so instead of dropping the change.
+        if acquiring {
+            if s.pixelFormat != current.pixelFormat, caps.pixelFormats.contains(s.pixelFormat) {
+                throw CameraError("Stop the exposure to change the pixel format.")
+            }
+            if caps.hasReverse, s.reverseX != current.reverseX || s.reverseY != current.reverseY {
+                throw CameraError("Stop the exposure to change the mirroring.")
+            }
+            if caps.hasBinningMode, s.binSum != current.binSum {
+                throw CameraError("Stop the exposure to change the binning mode.")
+            }
+        }
         if !acquiring, s.pixelFormat != current.pixelFormat, caps.pixelFormats.contains(s.pixelFormat) {
             try gcall("pixel format") { arv_camera_set_pixel_format_from_string(c, s.pixelFormat, $0) }
         }
@@ -383,6 +458,7 @@ public final class AravisCamera: CameraBackend {
         let old = readBack
         readBack = try setExposure(seconds)
         if live, abs(readBack - old) > 1e-9 {
+            lastGood = Date()
             if parser == nil { skip += 1 }                      // otherwise each frame says which exposure it had
             // A frame already under way keeps the old time. Rather than wait out a long one, restart the sensor.
             if old > 0.25, readBack < old, let c = cam {
@@ -445,7 +521,9 @@ public final class AravisCamera: CameraBackend {
     /// Stops the camera and frees the stream and any buffer held.
     private func teardown(abort: Bool = true) {
         if let p = pending { g_object_unref(UnsafeMutableRawPointer(p)); pending = nil }
-        if acquiring, let c = cam {
+        if acquiring, let c = cam, !dead {
+            // On a removed device each register write fails at once (libusb answers NO_DEVICE), so these do not
+            // block for long; `dead` skips them after the camera has been seen not to answer.
             if abort { _ = gtry { arv_camera_abort_acquisition(c, $0) } }
             _ = gtry { arv_camera_stop_acquisition(c, $0) }
         }
@@ -454,7 +532,8 @@ public final class AravisCamera: CameraBackend {
         triggered = false
         exposing = false
         if let s = stream { g_object_unref(UnsafeMutableRawPointer(s)); stream = nil }
-        if canTrigger, let c = cam { _ = gtry { arv_camera_set_string(c, "TriggerMode", "Off", $0) } }
+        if canTrigger, let c = cam, !dead { _ = gtry { arv_camera_set_string(c, "TriggerMode", "Off", $0) } }
+        frameFloor = nil
     }
 
     /// Whether binning or the region would change, which needs the acquisition stopped.
@@ -472,7 +551,10 @@ public final class AravisCamera: CameraBackend {
         // 2026-12-30 a run of triggered exposures switching between 2 s, 1 s, 2 ms and 0.5 ms each came back with
         // its own time. The acquisition stays open between exposures: stopping and restarting it between
         // triggers is what stalled the second exposure earlier.
+        clearCancel()
         if canTrigger {
+            // A retrigger may have left a second frame in flight: start from a fresh stream.
+            if staleRisk { teardown(); staleRisk = false }
             if !(acquiring && triggered) || layoutChanges(bin: bin, subframe: subframe) {
                 teardown()
                 try configure(exposure: exposure, bin: bin, subframe: subframe)
@@ -484,7 +566,6 @@ public final class AravisCamera: CameraBackend {
             } else {
                 readBack = try setExposure(exposure)
             }
-            if let s = stream { while let old = arv_stream_try_pop_buffer(s) { arv_stream_push_buffer(s, old) } }
             skip = 0
             retriggers = 0
             needFlush = false
@@ -505,16 +586,34 @@ public final class AravisCamera: CameraBackend {
 
     public func poll() -> ExposureProgress {
         guard acquiring, !live, let s = stream else { return ExposureProgress(phase: .idle) }
+        if isCanceled { return ExposureProgress(phase: .idle) }
         if pending == nil, let b = arv_stream_try_pop_buffer(s) {
             if triggered {
-                // The camera says which settings it used. A frame that is incomplete or does not match is dropped;
-                // if no good frame follows, the poll below triggers again.
-                let ok = arv_buffer_get_status(b) == ARV_BUFFER_STATUS_SUCCESS && matchesSettings(b) != false
+                // The camera says which settings it used. A frame that is incomplete, older than the trigger or
+                // does not match is dropped; if no good frame follows, the poll below triggers again. Once the
+                // retriggers are used up, a frame that differs only in its chunk values is accepted, and
+                // the chunk values are not used again: the camera reports them differently from its read-back.
+                let complete = arv_buffer_get_status(b) == ARV_BUFFER_STATUS_SUCCESS
+                let fresh = isFresh(b)
+                let match = matchesSettings(b)
+                var ok = complete && fresh && match != false
+                if complete && fresh && match == false && (chunkUntrusted || retriggers >= 2) {
+                    if !chunkUntrusted {
+                        warnOnce("frame chunk values \(chunkValues(b)) differ from the settings read back (\(readBack) s, \(current.gain) dB); trusting the frames")
+                    }
+                    chunkUntrusted = true
+                    ok = true
+                }
                 if ProcessInfo.processInfo.environment["ASTRO_DEBUG"] != nil, !ok {
                     FileHandle.standardError.write("dropped frame: status \(arv_buffer_get_status(b).rawValue), \(chunkValues(b)), want \(readBack)\n".data(using: .utf8)!)
                 }
-                if ok { pending = b; exposing = false } else { arv_stream_push_buffer(s, b) }
-            } else if skip > 0, matchesSettings(b) != true {
+                if ok {
+                    pending = b; exposing = false
+                    if retriggers > 0 { staleRisk = true }
+                    let id = arv_buffer_get_frame_id(b)
+                    if id > 0, id > (frameFloor ?? 0) { frameFloor = id }
+                } else { arv_stream_push_buffer(s, b) }
+            } else if skip > 0, chunkUntrusted || matchesSettings(b) != true {
                 skip -= 1; arv_stream_push_buffer(s, b); expStart = Date()
             } else {
                 pending = b
@@ -525,7 +624,7 @@ public final class AravisCamera: CameraBackend {
         if t < readBack { return ExposureProgress(phase: .exposing, remaining: readBack - t) }
         if triggered, t > readBack + 1, retriggers < 2 {           // the frame never came: take it again
             retriggers += 1
-            if (try? fire()) == nil { return ExposureProgress(phase: .error) }
+            do { try fire() } catch { return ExposureProgress(phase: isCanceled ? .idle : .error) }
             return ExposureProgress(phase: .exposing, remaining: readBack)
         }
         if !isAlive() { return ExposureProgress(phase: .error) }
@@ -549,6 +648,7 @@ public final class AravisCamera: CameraBackend {
     public var supportsLive: Bool { true }
 
     public func startLive(exposure: Double, bin: Int, subframe: Subframe?) throws {
+        clearCancel()
         teardown()
         try configure(exposure: exposure, bin: bin, subframe: subframe)
         setupChunks()
@@ -558,12 +658,22 @@ public final class AravisCamera: CameraBackend {
         needFlush = false
         lastExposure = readBack
         try startAcquisition(continuous: true)
+        lastGood = Date()
         live = true
     }
 
     public func nextFrame(timeout: Double) throws -> Frame? {
         guard live, let s = stream else { throw CameraError("the live stream is not running") }
-        guard let b = arv_stream_timeout_pop_buffer(s, UInt64(max(timeout, 0.001) * 1e6)) else { return nil }
+        // Wait in slices so that `cancel()` is honored within 50 ms.
+        let until = Date().addingTimeInterval(max(timeout, 0.001))
+        var popped: OpaquePointer?
+        while popped == nil {
+            if isCanceled { return nil }
+            let left = until.timeIntervalSinceNow
+            if left <= 0 { return nil }
+            popped = arv_stream_timeout_pop_buffer(s, UInt64(min(left, 0.05) * 1e6))
+        }
+        guard let b = popped else { return nil }
         defer { arv_stream_push_buffer(s, b) }                  // the buffer goes back to the stream after the copy
         guard arv_buffer_get_status(b) == ARV_BUFFER_STATUS_SUCCESS else {
             droppedFrames += 1
@@ -572,8 +682,13 @@ public final class AravisCamera: CameraBackend {
         }
         // A frame exposed with the previous time or gain. The camera says so when it attaches its settings;
         // otherwise one frame is dropped after each change.
-        if let ok = matchesSettings(b) {
-            if !ok { return nil }
+        if !chunkUntrusted, let ok = matchesSettings(b) {
+            if !ok {
+                // If no frame has matched for a while, the chunk values themselves are off: stop filtering.
+                guard Date().timeIntervalSince(lastGood) > 2 + 2 * readBack else { return nil }
+                warnOnce("no live frame matched the settings for 2 s (chunk \(chunkValues(b)), read back \(readBack) s, \(current.gain) dB); showing every frame")
+                chunkUntrusted = true
+            } else { lastGood = Date() }
         } else if skip > 0 { skip -= 1; return nil }
         return try convert(b, start: nil)
     }
