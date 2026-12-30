@@ -227,6 +227,8 @@ public final class CancelFlag: @unchecked Sendable {
 
 public extension CameraBackend {
     func cancel() {}
+    /// Warnings the backend has noted since the last call, for the app's log. Thread-safe.
+    func takeWarnings() -> [String] { [] }
     func settings() throws -> CameraSettings? { nil }
     func apply(_ s: CameraSettings) throws -> CameraSettings { throw CameraError("this camera has no such settings") }
     func setLiveExposure(_ seconds: Double) throws -> Double { seconds }
@@ -354,7 +356,13 @@ public final class AtikSDKCamera: CameraBackend {
                                       pixelX: Double(p.PixelMicronsX), pixelY: Double(p.PixelMicronsY),
                                       sdkVersion: AtikSDK.version)
         let want = device.serial
-        if !want.isEmpty, !sn.isEmpty, sn != want, !sn.contains(want), !want.contains(sn) {
+        // The two SDK calls may format the serial differently ("31" vs "Apx26 31"): compare whole tokens, so
+        // that serial 31 never accepts a camera with serial 131.
+        func tokens(_ s: String) -> Set<String> {
+            Set(s.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        }
+        let (a, b) = (tokens(sn), tokens(want))
+        if !want.isEmpty, !sn.isEmpty, a != b, !a.isSuperset(of: b), !b.isSuperset(of: a) {
             _ = ArtemisDisconnect(h); handle = nil
             throw CameraError("Connected to a camera with serial \(sn), but this tab is for serial \(want). It was closed again.")
         }

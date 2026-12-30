@@ -575,8 +575,10 @@ final class CameraModel: ObservableObject {
                     let a = cam.isAlive()
                     return (a, a ? cam.deviceTemperature() : nil)
                 }
+                let warnings = cam.takeWarnings()
                 Task { @MainActor in
                     guard self.connected else { return }
+                    for w in warnings { self.note("Camera: \(w)", error: true) }
                     if alive { self.statusFailures = 0; self.deviceTemp = t } else {
                         self.statusFailures += 1
                         if self.statusFailures >= 2 { self.markLost("The camera stopped answering.") }

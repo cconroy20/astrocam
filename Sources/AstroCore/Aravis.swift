@@ -137,8 +137,15 @@ public final class AravisCamera: CameraBackend {
     private func clearCancel() {
         cancelLock.lock(); canceled = false; cancelLock.unlock()
     }
+    private var warnings: [String] = []                 // guarded by cancelLock
     private func warnOnce(_ message: String) {
         FileHandle.standardError.write("Aravis: \(message)\n".data(using: .utf8)!)
+        cancelLock.lock(); warnings.append(message); cancelLock.unlock()
+    }
+    public func takeWarnings() -> [String] {
+        cancelLock.lock(); defer { cancelLock.unlock() }
+        let w = warnings; warnings = []
+        return w
     }
 
     public func close() {
