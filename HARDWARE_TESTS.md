@@ -38,3 +38,12 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 
 - A frame of a real scene, with the lens capped and then lit, has sensible counts.
 - After a replug the tab connects to the same serial. With two Atik cameras, each tab keeps its own camera.
+
+## Settings and status (2026-12-30 changes)
+
+- ZWO: set USB bandwidth 80, flip Horizontal, high-speed on and the anti-dew heater on. Quit the app, power-cycle the camera, start the app. The All camera options panel shows the same values after Connect, and the summary under its collapsed header matches. Typing 80 in the bandwidth field and pressing Return sends one value (80), not 8 then 80.
+- ZWO: a camera that lacks high-speed mode or hardware binning shows those rows dimmed, with "Not supported by this camera" as the help.
+- ZWO and Chameleon: run Loop with a slow hub or a low USB bandwidth setting until frames drop. The status line under Stop reads "Looping · x frames/s · frame n · dropped m" within about 2 s, and the count restarts from 0 with the next Loop.
+- ZWO and Atik: the Cooling panel shows "Holding" with the target the camera applied after Cool. A setpoint typed outside the range (for the ZWO, its SDK range; for the Atik, -50 to +30 °C) is brought inside it.
+- A failed Connect (unplug the 12 V supply of an Atik, or hold the camera open in another program) shows the reason in orange under the Connect button and as a banner over the image.
+

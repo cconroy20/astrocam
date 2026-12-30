@@ -93,6 +93,9 @@ struct CameraPanel: View {
                           : model.driver == .zwo
                           ? String(format: "%@ %@, %.2f µm pixels, ZWO ASI SDK %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
                           : String(format: "%@ %@, %.2f µm pixels, Atik SDK %d", p.manufacturer, p.model, p.pixelX, p.sdkVersion))
+                if model.isSimulated {
+                    Text("Simulated camera: the frames are made up, no hardware").font(.system(size: 12.5)).foregroundStyle(Theme.heading)
+                }
                 Readout("Sensor", "\(p.width) × \(p.height)")
                 if model.driver == .aravis || model.driver == .zwo {
                     Readout("Link", p.linkSpeed.isEmpty ? "not reported" : p.linkSpeed, tint: p.superSpeed ? nil : Theme.warn)
@@ -108,7 +111,7 @@ struct CameraPanel: View {
                     }
                 }
                 Button("Disconnect") { model.disconnect() }.buttonStyle(ChipStyle()).disabled(model.running)
-                    .help("Release the camera so other programs can use it")
+                    .help(model.running ? "Stop the \(model.looping ? "loop" : "exposure") before disconnecting" : "Release the camera so other programs can use it")
             } else {
                 Text(model.title).font(.system(size: 16.5, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.text)
                 if let d = model.device {
@@ -119,10 +122,13 @@ struct CameraPanel: View {
                                 : "Not connected.").font(.system(size: 13.5)).foregroundStyle(.secondary)
                 HStack {
                     Button("Connect") { model.connect() }.buttonStyle(ChipStyle(active: true))
-                        .help("Connect to this camera. An Atik needs its 12 V supply as well as USB.")
+                        .help(model.busy ? "The camera is still connecting" : "Connect to this camera. An Atik needs its 12 V supply as well as USB.")
                     if model.busy { ProgressView().controlSize(.small) }
                 }
                 .disabled(model.busy)
+                if let e = model.connectError, !model.busy {
+                    Text(e).font(.system(size: 12.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -144,7 +150,7 @@ struct TemperaturePanel: View {
 struct CoolingPanel: View {
     @ObservedObject var model: CameraModel
     var body: some View {
-        Panel("Cooling") {
+        Panel("Cooling", tag: model.isSimulated ? "(simulated)" : nil) {
             let c = model.cooling
             Readout("Sensor", c?.temperature.map { String(format: "%.2f °C", $0) } ?? "–")
             Readout("Cooler", c.map { $0.warming ? "warming up" : ($0.on ? "on" : "off") } ?? "–")
@@ -163,7 +169,7 @@ struct CoolingPanel: View {
                 Spacer()
                 Button("Cool") { model.startCooling() }.buttonStyle(ChipStyle()).help("Turn the cooler on and hold the sensor at the setpoint")
                 Button("Warm Up") { model.warmUp() }.buttonStyle(ChipStyle()).disabled(!(c?.on ?? false))
-                    .help(model.driver == .zwo ? "Switch the cooler off" : "Ramp the cooler down gently, then switch it off")
+                    .help(!(c?.on ?? false) ? "The cooler is off" : model.driver == .zwo ? "Switch the cooler off" : "Ramp the cooler down gently, then switch it off")
             }
         }
     }
@@ -177,11 +183,33 @@ extension CameraModel {
     }
 }
 
+extension CameraModel {
+    /// Help for a control that cannot change during a run: the reason while one runs, else the usual text.
+    func help(_ normal: String, changing what: String) -> String {
+        running ? "Stop the \(looping ? "loop" : "exposure") to change \(what)" : normal
+    }
+
+    /// Why Expose and Loop are unavailable, or nil when they are not.
+    var exposeBlocked: String? {
+        if !connected { return "Connect the camera first" }
+        if busy { return "The camera is still connecting" }
+        if running { return "Stop the current run first" }
+        return nil
+    }
+
+    /// A time in the shortest unit that keeps it readable: "32 µs", "10 ms", "0.1 s", "60 s".
+    static func timeLabel(_ t: Double) -> String {
+        t < 1e-3 ? String(format: "%g µs", (t * 1e6 * 100).rounded() / 100)
+                 : t < 0.1 ? String(format: "%g ms", (t * 1e3 * 100).rounded() / 100)
+                 : String(format: "%g s", (t * 100).rounded() / 100)
+    }
+}
+
 struct ExposurePanel: View {
     @ObservedObject var model: CameraModel
+    /// The same buttons on every camera, those the camera's range allows.
     private var quick: [Double] {
-        model.wideExposure ? [model.minExposure, 0.001, 0.01, 0.1, 1, 10].filter { $0 >= model.minExposure && $0 <= model.maxExposure }
-                              : [model.minExposure, 0.01, 0.1, 1, 10, 60]
+        [0.001, 0.01, 0.1, 1, 10, 60].filter { $0 >= model.minExposure && $0 <= model.maxExposure }
     }
 
     var body: some View {
@@ -191,27 +219,18 @@ struct ExposurePanel: View {
                 Segmented(selection: $model.frameType, options: FrameKind.allCases.map { ($0, $0.label) })
                     .disabled(model.running)
             }
-            .help("What the frames are. Dark and bias close the shutter on a camera that has one; a bias uses the shortest exposure. The type goes in the file name and the IMAGETYP keyword.")
+            .help(model.help("What the frames are. Dark and bias close the shutter on a camera that has one; a bias uses the shortest exposure. The type goes in the file name and the IMAGETYP keyword.", changing: "the frame type"))
             if model.needsCap {
                 Text("Cap the lens: this camera has no shutter.")
                     .font(.system(size: 12.5)).foregroundStyle(Theme.warn)
             }
             Group {
-                if model.wideExposure {
-                    ChameleonExposure(model: model)
-                } else {
-                    HStack(spacing: 6) {
-                        Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                        NumberField(title: "s", value: model.shownExposure, width: 76, minimum: model.minExposure, live: false)
-                        Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
-                    }
-                    .help(model.frameType == .bias ? "A bias uses the camera's shortest exposure" : "Exposure time in seconds")
-                }
+                ExposureTime(model: model)
                 HStack(spacing: 4) {
                     ForEach(quick, id: \.self) { q in
-                        Button(q < 0.001 ? String(format: "%.0f µ", q * 1e6) : q < 1 ? String(format: "%g", q) : String(format: "%.0f", q)) { model.exposure = q }
+                        Button { model.exposure = q } label: { Text(CameraModel.timeLabel(q)).lineLimit(1).fixedSize() }
                             .buttonStyle(ChipStyle(selected: model.shownExposure.wrappedValue == q))
-                            .help(q < 0.001 ? String(format: "%.0f µs", q * 1e6) : "\(String(format: "%g", q)) s")
+                            .help(model.frameType == .bias ? "A bias uses the shortest exposure. Change the type to set a time." : "Set the exposure to \(CameraModel.timeLabel(q))")
                     }
                 }
             }
@@ -240,7 +259,7 @@ struct ExposurePanel: View {
                     Segmented(selection: $model.bin, options: (1...model.maxBin).map { ($0, "\($0)×") })
                         .disabled(model.running)
                 }
-                .help("Combine pixels in the camera: 2× is 2 by 2 pixels. The subframe stays in sensor pixels.")
+                .help(model.help("Combine pixels in the camera: 2× is 2 by 2 pixels. The subframe stays in sensor pixels.", changing: "binning"))
             }
             HStack(spacing: 6) {
                 Text("Frames").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
@@ -254,12 +273,12 @@ struct ExposurePanel: View {
                 Button(model.count > 1 ? "Expose \(model.count)" : "Expose") { model.expose() }
                     .buttonStyle(ChipStyle(active: true))
                     .disabled(!model.canExpose)
-                    .help("Take the set number of frames (⌘↩)")
+                    .help(model.exposeBlocked ?? "Take the set number of frames (⌘↩)")
                 Button("Loop") { model.expose(loop: true) }.buttonStyle(ChipStyle()).disabled(!model.canExpose)
-                    .help("Expose again and again until Stop (⌘L)")
+                    .help(model.exposeBlocked ?? "Expose again and again until Stop (⌘L)")
                 Button("Stop") { model.stop() }.buttonStyle(ChipStyle())
                     .disabled(!model.running)
-                    .help("Abort the exposure now (⌘.)")
+                    .help(model.running ? "Abort the exposure now (⌘.)" : "Nothing is running")
             }
             if model.running { ExposureProgressView(model: model) }
         }
@@ -268,35 +287,50 @@ struct ExposurePanel: View {
 
 struct ExposureProgressView: View {
     @ObservedObject var model: CameraModel
+
     var body: some View {
-        let p = model.progress
-        let total = model.effectiveExposure
-        let fraction: Double = switch p.phase {
-        case .exposing: 1 - min(1, p.remaining / total)
-        case .downloading, .reading: Double(p.download) / 100
-        default: 0
-        }
-        VStack(alignment: .leading, spacing: 3) {
-            ProgressView(value: fraction).tint(Theme.accent)
-            HStack {
-                Text(phaseText(p)).monospacedDigit()
-                Spacer()
-                Text(model.liveActive ? (model.fps.map { String(format: "streaming, %.1f frames/s", $0) } ?? "streaming") :
-                        model.looping ? "frame \(model.sequenceDone + 1), looping" :
-                        model.sequenceTotal > 1 ? "frame \(min(model.sequenceDone + 1, model.sequenceTotal)) of \(model.sequenceTotal)" : "")
+        if model.liveActive {
+            // A free-running stream has no exposure to count down: one line says it is running.
+            Text(liveText).font(.system(size: 12.5).monospacedDigit()).foregroundStyle(.secondary)
+        } else {
+            let p = model.progress
+            let total = model.effectiveExposure
+            let fraction: Double = switch p.phase {
+            case .exposing: 1 - min(1, p.remaining / total)
+            case .downloading, .reading: Double(p.download) / 100
+            default: 0
             }
-            .font(.system(size: 12.5)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                ProgressView(value: fraction).tint(Theme.accent)
+                HStack {
+                    Text(phaseText(p)).monospacedDigit()
+                    Spacer()
+                    Text(model.looping ? "frame \(model.sequenceDone + 1), looping" :
+                            model.sequenceTotal > 1 ? "frame \(min(model.sequenceDone + 1, model.sequenceTotal)) of \(model.sequenceTotal)" : "")
+                }
+                .font(.system(size: 12.5)).foregroundStyle(.secondary)
+            }
         }
+    }
+
+    /// "Looping · 2.0 frames/s · frame 37 · dropped 2"
+    private var liveText: String {
+        var parts = ["Looping"]
+        if let f = model.fps { parts.append(String(format: "%.1f frames/s", f)) }
+        parts.append(model.sequenceDone > 0 ? "frame \(model.sequenceDone)" : "waiting for the first frame")
+        if model.dropped > 0 { parts.append("dropped \(model.dropped)") }
+        return parts.joined(separator: " · ")
     }
 
     private func phaseText(_ p: ExposureProgress) -> String {
         switch p.phase {
-        case .exposing: return p.remaining > 0.05 ? String(format: "exposing, %.1f s left", p.remaining) : "exposing"
-        case .downloading, .reading: return "reading out, \(p.download)%"
-        case .waiting: return model.exposureStarted == nil ? "waiting for the next frame" : "starting"
-        case .flushing: return "flushing"
-        case .idle: return "starting"
-        case .error: return "camera error"
+        case .exposing: return p.remaining > 0.05 ? String(format: "Exposing, %.1f s left", p.remaining) : "Exposing"
+        case .reading: return "Reading out, \(p.download)%"
+        case .downloading: return "Downloading, \(p.download)%"
+        case .waiting: return model.exposureStarted == nil ? "Waiting for the next frame" : "Starting"
+        case .flushing: return "Flushing"
+        case .idle: return "Starting"
+        case .error: return "Camera error"
         }
     }
 }
@@ -304,7 +338,7 @@ struct ExposureProgressView: View {
 struct SensorPanel: View {
     @ObservedObject var model: CameraModel
     var body: some View {
-        Panel("Gain/offset", collapsed: true) {
+        Panel("Gain/offset", collapsed: true, summary: model.gain.map { "Gain \($0.active.gain) · Offset \($0.active.offset)" }) {
             if let g = model.gain {
                 Picker("Presets", selection: $model.gainMode) {
                     ForEach(GainMode.allCases.filter { g.labels.isEmpty || $0 == .custom || g.labels[$0] != nil }) { m in
@@ -328,6 +362,7 @@ struct SensorPanel: View {
                 }
                 HStack {
                     Button("Apply") { model.applyGain() }.buttonStyle(ChipStyle()).disabled(model.running)
+                        .help(model.help("Send the gain and offset to the camera", changing: "gain"))
                     Spacer()
                     Text("in use: gain \(g.active.gain), offset \(g.active.offset)").font(.system(size: 12.5)).foregroundStyle(.secondary)
                         .help("Gain and offset the camera is using")
@@ -346,7 +381,7 @@ struct SavingPanel: View {
         return model.autosave || model.autosaveBytes > 0 ? "This run \(CameraModel.gb(model.autosaveBytes)) · \(free)" : free
     }
     var body: some View {
-        Panel("Save file", collapsed: true) {
+        Panel("Save file", collapsed: true, summary: "\(model.autosave ? "Autosave \(model.saveFormat.label)" : "Autosave off") · \(model.saveFolder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))") {
             HStack(spacing: 6) {
                 Text("Format").foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
                 Segmented(selection: $model.saveFormat, options: SaveFormat.allCases.map { ($0, $0.label) })
@@ -398,9 +433,9 @@ struct SavingPanel: View {
             }.font(.system(size: 13.5)).help("Focal length in millimeters, for the FOCALLEN keyword. With no plate scale set, the pixel scale in the file is worked out from it and the pixel size.")
             HStack {
                 Button("Save Frame") { model.save() }.buttonStyle(ChipStyle()).disabled(model.frame == nil)
-                    .help(model.frame.map { "Save as " + model.fileName(for: $0).replacingOccurrences(of: ".fits", with: model.saveFormat == .fits ? ".fits" : model.saveFormat == .png ? ".png" : ".fits and .png") + " (⌘S)" } ?? "Save the frame shown (⌘S)")
+                    .help(model.frame == nil ? "No frame to save yet" : model.frame.map { "Save as " + model.fileName(for: $0).replacingOccurrences(of: ".fits", with: model.saveFormat == .fits ? ".fits" : model.saveFormat == .png ? ".png" : ".fits and .png") + " (⌘S)" } ?? "Save the frame shown (⌘S)")
                 Button("Save As…") { model.saveAs() }.buttonStyle(ChipStyle()).disabled(model.frame == nil)
-                    .help("Save the frame shown under a name you choose; end it in .fits or .png (⇧⌘S)")
+                    .help(model.frame == nil ? "No frame to save yet" : "Save the frame shown under a name you choose; end it in .fits or .png (⇧⌘S)")
             }
         }
     }
@@ -411,8 +446,15 @@ struct OptionsPanel: View {
     @ObservedObject var model: CameraModel
     @State private var edits: [UInt16: Int] = [:]
 
+    private var summary: String? {
+        var parts: [String] = []
+        if let s = model.speed { parts.append(s.short) }
+        if let a = model.advanced { parts.append("hot-pixel removal \(a.hotPixelRemoval ? "on" : "off")") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     var body: some View {
-        Panel("All camera options", collapsed: true, onExpand: { model.refreshAdvanced() }) { content }
+        Panel("All camera options", collapsed: true, summary: summary, onExpand: { model.refreshAdvanced() }) { content }
     }
 
     @ViewBuilder private var content: some View {
@@ -433,7 +475,7 @@ struct OptionsPanel: View {
             }
             .font(.system(size: 13.5))
             .disabled(model.running)
-            .help("Power mode of the sensor electronics. PowerSave switches off circuits not needed during the exposure, for the lowest noise.")
+            .help(model.help("Power mode of the sensor electronics. PowerSave switches off circuits not needed during the exposure, for the lowest noise.", changing: "the readout mode"))
         }
         if let c = model.cooling, c.canSetPower {
             HStack(spacing: 6) {
@@ -496,9 +538,9 @@ struct OptionsPanel: View {
     }
 }
 
-/// The Chameleon's exposure: a field in microseconds, milliseconds or seconds, and a slider that runs on a log
-/// scale from the camera's shortest time to its longest.
-struct ChameleonExposure: View {
+/// The exposure time on every camera: a field in microseconds, milliseconds or seconds, and a slider that runs on
+/// a log scale from the camera's shortest time to its longest.
+struct ExposureTime: View {
     @ObservedObject var model: CameraModel
     @AppStorage("exposureUnit") private var unit = "ms"
     private var scale: Double { unit == "µs" ? 1e-6 : unit == "ms" ? 1e-3 : 1 }
@@ -511,7 +553,8 @@ struct ChameleonExposure: View {
                             width: 76, format: .number.precision(.fractionLength(0...4)).grouping(.never), live: false)
                 Segmented(selection: $unit, options: [("µs", "µs"), ("ms", "ms"), ("s", "s")])
             }
-            .help("Exposure time. The camera's range is \(String(format: "%g µs to %g s", model.minExposure * 1e6, model.maxExposure)).")
+            .help(model.frameType == .bias ? "A bias uses the camera's shortest exposure, \(CameraModel.timeLabel(model.minExposure))"
+                  : "Exposure time. Minimum \(CameraModel.timeLabel(model.minExposure)), maximum \(CameraModel.timeLabel(model.maxExposure)).")
             Slider(value: Binding(get: { log10(max(model.shownExposure.wrappedValue, model.minExposure)) },
                                   set: { model.shownExposure.wrappedValue = min(max(pow(10, $0), model.minExposure), model.maxExposure) }),
                    in: log10(model.minExposure)...log10(model.maxExposure))
@@ -555,13 +598,21 @@ struct ChameleonGainPanel: View {
 struct ChameleonOptionsPanel: View {
     @ObservedObject var model: CameraModel
     let caps: ChameleonCaps
+    private var summary: String? {
+        var parts = [model.cham.pixelFormat.isEmpty ? nil : model.cham.pixelFormat]
+        if caps.hasBinningMode { parts.append(model.cham.binSum ? "sum bin" : "avg bin") }
+        if model.cham.frameRate > 0 { parts.append(String(format: "limit %g Hz", model.cham.frameRate)) }
+        if model.cham.reverseX || model.cham.reverseY { parts.append("mirror " + (model.cham.reverseX ? "X" : "") + (model.cham.reverseY ? "Y" : "")) }
+        let p = parts.compactMap { $0 }
+        return p.isEmpty ? nil : p.joined(separator: " · ")
+    }
     var body: some View {
-        Panel("All camera options", collapsed: true) {
+        Panel("All camera options", collapsed: true, summary: summary) {
             Picker("Pixel format", selection: Binding(get: { model.cham.pixelFormat }, set: { v in model.setChameleon { $0.pixelFormat = v } })) {
                 ForEach(caps.pixelFormats, id: \.self) { Text(Self.label($0)).tag($0) }
             }
             .font(.system(size: 13.5)).disabled(model.running)
-            .help("Counts are kept as the camera sends them: 8, 12 or 16 bits. Mono16 holds the 12-bit data shifted up four bits.")
+            .help(model.help("Counts are kept as the camera sends them: 8, 12 or 16 bits. Mono16 holds the 12-bit data shifted up four bits.", changing: "the pixel format"))
             if let lo = caps.frameRateMin, let hi = caps.frameRateMax {
                 HStack(spacing: 6) {
                     Text("Rate limit").foregroundStyle(.secondary)
@@ -574,7 +625,7 @@ struct ChameleonOptionsPanel: View {
             if caps.hasBinningMode {
                 Toggle("Binning adds pixels", isOn: Binding(get: { model.cham.binSum }, set: { v in model.setChameleon { $0.binSum = v } }))
                     .font(.system(size: 13.5)).disabled(model.running)
-                    .help("Add the binned pixels instead of averaging them")
+                    .help(model.help("Add the binned pixels instead of averaging them", changing: "the binning mode"))
             }
             if caps.hasReverse {
                 HStack(spacing: 14) {
@@ -582,7 +633,7 @@ struct ChameleonOptionsPanel: View {
                     Toggle("Mirror Y", isOn: Binding(get: { model.cham.reverseY }, set: { v in model.setChameleon { $0.reverseY = v } }))
                 }
                 .font(.system(size: 13.5)).disabled(model.running)
-                .help("Flip the image in the camera, before it is sent")
+                .help(model.help("Flip the image in the camera, before it is sent", changing: "mirroring"))
             }
         }
     }
@@ -603,39 +654,44 @@ struct ChameleonOptionsPanel: View {
 struct ZWOOptionsPanel: View {
     @ObservedObject var model: CameraModel
     let caps: ZWOCaps
+    private static let flips = ["none", "horizontal", "vertical", "both"]
+    private static let unsupported = "Not supported by this camera"
+
+    private var summary: String? {
+        guard let z = model.advanced?.zwo else { return nil }
+        var parts: [String] = []
+        if caps.hasBandwidth { parts.append("USB \(z.bandwidth)%") }
+        if caps.hasHighSpeed { parts.append(z.highSpeed ? "high-speed" : "normal speed") }
+        if caps.hasHardwareBin { parts.append(z.hardwareBin ? "hardware bin" : "avg bin") }
+        if caps.hasFlip, z.flip != 0 { parts.append("flip \(Self.flips[min(z.flip, 3)])") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     var body: some View {
-        Panel("All camera options", collapsed: true, onExpand: { model.refreshAdvanced() }) {
+        Panel("All camera options", collapsed: true, summary: summary, onExpand: { model.refreshAdvanced() }) {
             if let z = model.advanced?.zwo {
-                if let lo = caps.bandwidthMin, let hi = caps.bandwidthMax {
-                    HStack(spacing: 6) {
-                        Text("USB bandwidth").foregroundStyle(.secondary)
-                        IntField(title: "%", value: Binding(get: { z.bandwidth }, set: { let v = min(max($0, lo), hi); model.setAdvanced(.zwoBandwidth(v), "USB bandwidth \(v)%") }), width: 50, live: false)
-                        Text("% (\(lo)–\(hi))").foregroundStyle(.tertiary)
-                    }.font(.system(size: 13.5))
-                    .help("The share of the USB link the camera may use. Lower it when two cameras share a hub or frames drop.")
+                HStack(spacing: 6) {
+                    Text("USB bandwidth").foregroundStyle(.secondary)
+                    let lo = caps.bandwidthMin ?? 40, hi = caps.bandwidthMax ?? 100
+                    IntField(title: "%", value: Binding(get: { z.bandwidth }, set: { let v = min(max($0, lo), hi); model.setAdvanced(.zwoBandwidth(v), "USB bandwidth \(v)%") }), width: 50, live: false)
+                        .disabled(!caps.hasBandwidth)
+                    Text(caps.hasBandwidth ? "% (\(lo)–\(hi))" : "%").foregroundStyle(.tertiary)
+                }.font(.system(size: 13.5))
+                .help(caps.hasBandwidth ? "The share of the USB link the camera may use. Lower it when two cameras share a hub or frames drop. Press Return to set it." : Self.unsupported)
+                Toggle("High-speed mode", isOn: Binding(get: { z.highSpeed }, set: { model.setAdvanced(.zwoHighSpeed($0), "High-speed mode \($0 ? "on" : "off")") }))
+                    .font(.system(size: 13.5)).disabled(model.running || !caps.hasHighSpeed)
+                    .help(!caps.hasHighSpeed ? Self.unsupported : model.help("Faster readout at the cost of more noise", changing: "high-speed mode"))
+                Toggle("Hardware binning", isOn: Binding(get: { z.hardwareBin }, set: { model.setAdvanced(.zwoHardwareBin($0), "Hardware binning \($0 ? "on" : "off")") }))
+                    .font(.system(size: 13.5)).disabled(model.running || !caps.hasHardwareBin)
+                    .help(!caps.hasHardwareBin ? Self.unsupported : model.help("Bin in the sensor instead of in the SDK", changing: "hardware binning"))
+                Picker("Flip", selection: Binding(get: { z.flip }, set: { model.setAdvanced(.zwoFlip($0), "Flip \(Self.flips[min(max($0, 0), 3)])") })) {
+                    Text("None").tag(0); Text("Horizontal").tag(1); Text("Vertical").tag(2); Text("Both").tag(3)
                 }
-                if caps.hasHighSpeed {
-                    Toggle("High-speed mode", isOn: Binding(get: { z.highSpeed }, set: { model.setAdvanced(.zwoHighSpeed($0), "High-speed mode \($0 ? "on" : "off")") }))
-                        .font(.system(size: 13.5)).disabled(model.running)
-                        .help("Faster readout at the cost of more noise")
-                }
-                if caps.hasHardwareBin {
-                    Toggle("Hardware binning", isOn: Binding(get: { z.hardwareBin }, set: { model.setAdvanced(.zwoHardwareBin($0), "Hardware binning \($0 ? "on" : "off")") }))
-                        .font(.system(size: 13.5)).disabled(model.running)
-                        .help("Bin in the sensor instead of in the SDK")
-                }
-                if caps.hasFlip {
-                    Picker("Flip", selection: Binding(get: { z.flip }, set: { model.setAdvanced(.zwoFlip($0), "Flip \(["none", "horizontal", "vertical", "both"][$0])") })) {
-                        Text("None").tag(0); Text("Horizontal").tag(1); Text("Vertical").tag(2); Text("Both").tag(3)
-                    }
-                    .font(.system(size: 13.5)).disabled(model.running)
-                    .help("Flip the image in the SDK, before it is sent to the app")
-                }
-                if caps.hasAntiDew {
-                    Toggle("Anti-dew heater", isOn: Binding(get: { z.antiDew }, set: { model.setAdvanced(.zwoAntiDew($0), "Anti-dew heater \($0 ? "on" : "off")") }))
-                        .font(.system(size: 13.5))
-                        .help("Warm the window to keep dew off")
-                }
+                .font(.system(size: 13.5)).disabled(model.running || !caps.hasFlip)
+                .help(!caps.hasFlip ? Self.unsupported : model.help("Flip the image in the SDK, before it is sent to the app", changing: "flip"))
+                Toggle("Anti-dew heater", isOn: Binding(get: { z.antiDew }, set: { model.setAdvanced(.zwoAntiDew($0), "Anti-dew heater \($0 ? "on" : "off")") }))
+                    .font(.system(size: 13.5)).disabled(!caps.hasAntiDew)
+                    .help(caps.hasAntiDew ? "Warm the window to keep dew off" : Self.unsupported)
             }
         }
     }

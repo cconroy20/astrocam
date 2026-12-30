@@ -34,7 +34,7 @@ final class SmoothCache: @unchecked Sendable {
 
 /// A tab's saved settings. Each camera keeps its own, so two tabs never write to the same keys; a camera
 /// is known by its driver and serial number.
-struct Prefs: Sendable {
+struct Prefs: @unchecked Sendable {
     let prefix: String
     private let d = UserDefaults.standard
     init(_ key: String) { prefix = "cam." + key + "." }
@@ -115,6 +115,7 @@ final class CameraModel: ObservableObject {
     @Published private(set) var deviceTemp: Double?
     /// Frames per second over the last second or two of a stream, as measured here.
     @Published private(set) var fps: Double?
+    @Published private(set) var dropped = 0               // frames the camera lost in this stream
     /// Binning for cameras that bin in hardware (the Chameleon); the Atik cameras bin only in software.
     @Published var bin = 1 { didSet { defaults.set(bin, forKey: "bin") } }
 
@@ -425,10 +426,29 @@ final class CameraModel: ObservableObject {
 
     // MARK: - Log
 
+    /// An error shown over the image for a few seconds; the log keeps it.
+    @Published private(set) var banner: String?
+    private var bannerToken = 0
+    /// Why the last Connect failed, shown under the button.
+    @Published private(set) var connectError: String?
+    /// True once the user has clicked a star: the hint at the left of the status bar goes away for good.
+    @Published private(set) var hintSeen = UserDefaults.standard.bool(forKey: "hintSeen")
+
     func note(_ text: String, error: Bool = false) {
         log.append(LogLine(time: Date(), text: text, error: error))
         if log.count > 400 { log.removeFirst(log.count - 400) }
+        if error {
+            banner = text
+            bannerToken += 1
+            let token = bannerToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { MainActor.assumeIsolated { if self.bannerToken == token { self.banner = nil } } }
+        }
     }
+
+    func dismissBanner() { banner = nil }
+
+    /// Hook for the snapshot checks: shows a test error the way a camera error appears.
+    func injectError(_ text: String) { note(text, error: true) }
 
     // MARK: - Connection
 
@@ -449,6 +469,7 @@ final class CameraModel: ObservableObject {
         busy = true
         lost = false
         lastError = false
+        connectError = nil
         let scene = simScene, dev = device, prefs = defaults
         cameraQueue.async {
             do {
@@ -535,7 +556,9 @@ final class CameraModel: ObservableObject {
                     guard !self.closed else { return }
                     self.busy = false
                     self.lastError = true
-                    self.note("Could not connect: \(error.localizedDescription)", error: true)
+                    let msg = "Could not connect: \(error.localizedDescription). Quit other camera programs, check the cable and try Connect again."
+                    self.connectError = msg
+                    self.note(msg, error: true)
                 }
             }
         }
@@ -646,8 +669,10 @@ final class CameraModel: ObservableObject {
                     return (a, a ? cam.deviceTemperature() : nil)
                 }
                 let warnings = cam.takeWarnings()
+                let lost = cam.droppedFrames
                 Task { @MainActor in
                     guard self.connected else { return }
+                    if self.dropped != lost { self.dropped = lost }
                     for w in warnings { self.note("Camera: \(w)", error: true) }
                     if alive { self.statusFailures = 0; self.deviceTemp = t } else {
                         self.statusFailures += 1
@@ -661,7 +686,9 @@ final class CameraModel: ObservableObject {
                 if c.on, c.setpoint == nil { c.setpoint = (cam as? ZWOCamera)?.appliedSetpoint }
                 return c
             } }
+            let lost = cam.droppedFrames
             Task { @MainActor in
+                if self.dropped != lost { self.dropped = lost }
                 switch result {
                 case .success(let c):
                     self.statusFailures = 0
@@ -669,7 +696,7 @@ final class CameraModel: ObservableObject {
                 case .failure(let e):
                     self.statusFailures += 1
                     if self.statusFailures == 3 {
-                        self.note("Camera is not answering (\(e.localizedDescription)). Check the USB cable and 12 V supply.", error: true)
+                        self.note("Reading the camera status: \(e.localizedDescription). The camera is not answering. Check the USB cable and 12 V supply.", error: true)
                         if !self.isSimulated { self.markLost("The camera stopped answering.") }
                     }
                 }
@@ -690,7 +717,7 @@ final class CameraModel: ObservableObject {
                     self.note(String(format: "Cooling to %.1f °C.", applied)); self.refreshStatus()
                 }
             } catch {
-                Task { @MainActor in self.note("Cooling: \(error.localizedDescription)", error: true) }
+                Task { @MainActor in self.note("Starting the cooler: \(error.localizedDescription). Check the 12 V supply and try Cool again.", error: true) }
             }
         }
     }
@@ -826,6 +853,7 @@ final class CameraModel: ObservableObject {
         sequenceTotal = loop ? 0 : max(1, count)
         liveActive = loop && (cameraStreams)
         fps = nil
+        dropped = 0
         fpsMarks = []
         if liveActive { beginLive() } else { beginNext() }
     }
@@ -853,7 +881,7 @@ final class CameraModel: ObservableObject {
             } catch {
                 Task { @MainActor in
                     guard self.runID == id else { return }
-                    self.note("Live stream: \(error.localizedDescription)", error: true)
+                    self.note("Starting the live stream: \(error.localizedDescription). Try Loop again.", error: true)
                     self.lastError = true
                     self.finishSequence()
                 }
@@ -871,7 +899,7 @@ final class CameraModel: ObservableObject {
                     guard self.runID == id, self.running else { return }
                     if let f { self.receivedLive(f) } else if let t = self.exposureStarted,
                                                               Date().timeIntervalSince(t) > (self.exposureSettings?.exposure ?? 0) + 60 {
-                        self.note("The camera sent no frame for 60 s.", error: true)
+                        self.note("The camera sent no frame for 60 s. Check the cable and try Loop again.", error: true)
                         self.lastError = true
                         self.stop()
                         return
@@ -881,7 +909,7 @@ final class CameraModel: ObservableObject {
             } catch {
                 Task { @MainActor in
                     guard self.runID == id else { return }
-                    self.note("Live stream: \(error.localizedDescription)", error: true)
+                    self.note("Reading the live stream: \(error.localizedDescription). Try Loop again.", error: true)
                     self.lastError = true
                     self.stop()
                     if !self.isSimulated { self.refreshStatus() }
@@ -963,7 +991,7 @@ final class CameraModel: ObservableObject {
             } catch {
                 Task { @MainActor in
                     guard self.runID == id else { return }
-                    self.note("Exposure: \(error.localizedDescription)", error: true)
+                    self.note("Starting the exposure: \(error.localizedDescription). Try Expose again.", error: true)
                     self.lastError = true
                     self.finishSequence()
                 }
@@ -1000,8 +1028,8 @@ final class CameraModel: ObservableObject {
                 self.pollErrors = p.phase == .error ? self.pollErrors + 1 : 0
                 let overdue = self.exposureStarted.map { Date().timeIntervalSince($0) > (self.exposureSettings?.exposure ?? 0) + 60 } ?? false
                 if self.pollErrors >= 30 || overdue {
-                    self.note(overdue ? "The camera sent no frame within 60 s of the exposure's end." :
-                                        "The camera stopped answering.", error: true)
+                    self.note(overdue ? "The camera sent no frame within 60 s of the exposure's end. Check the cable and try Expose again." :
+                                        "The camera stopped answering. Check the cable and the 12 V supply, then try again.", error: true)
                     self.lastError = true
                     self.stop()
                     if !self.isSimulated { self.refreshStatus() }
@@ -1029,7 +1057,7 @@ final class CameraModel: ObservableObject {
             } catch {
                 Task { @MainActor in
                     guard self.runID == id else { return }
-                    self.note("Readout: \(error.localizedDescription)", error: true)
+                    self.note("Reading out the frame: \(error.localizedDescription). Try Expose again.", error: true)
                     self.lastError = true
                     self.finishSequence()
                 }
@@ -1255,6 +1283,7 @@ final class CameraModel: ObservableObject {
     /// Measures the star nearest a point and follows it in later frames; nil clears the star.
     func measureStar(at p: CGPoint?) {
         starTarget = p
+        if p != nil && !hintSeen { hintSeen = true; UserDefaults.standard.set(true, forKey: "hintSeen") }
         remeasureStar(resetHistory: true)
         if p != nil && star == nil { note("No source stands out above the sky near that point.") }
     }

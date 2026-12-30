@@ -71,6 +71,8 @@ struct Segmented<T: Hashable>: View {
     @Binding var selection: T
     let options: [(T, String)]
     var fill = false
+    /// Options that cannot be chosen now, each with the reason, shown as the option's help.
+    var unavailable: [T: String] = [:]
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
@@ -86,8 +88,10 @@ struct Segmented<T: Hashable>: View {
                     .padding(.vertical, 4)
                     .frame(maxWidth: fill ? .infinity : nil)
                     .background(on ? Theme.selected : Theme.chip)
+                    .opacity(unavailable[o.0] == nil ? 1 : 0.4)
                     .contentShape(Rectangle())
-                    .onTapGesture { selection = o.0 }
+                    .onTapGesture { if unavailable[o.0] == nil { selection = o.0 } }
+                    .modifier(Tip(text: unavailable[o.0]))
             }
         }
         .fixedSize(horizontal: !fill, vertical: true)
@@ -97,16 +101,31 @@ struct Segmented<T: Hashable>: View {
     }
 }
 
+/// Help text on a view, only when there is some, so an outer help still shows over the rest.
+struct Tip: ViewModifier {
+    let text: String?
+    func body(content: Content) -> some View {
+        if let text { content.help(text) } else { content }
+    }
+}
+
 /// A section of a side column. The header bar is a button that collapses or expands the section; the app
 /// remembers each section's state by its title.
 struct Panel<Content: View>: View {
     let title: String
+    /// A short note after the title, always shown ("simulated").
+    let tag: String?
+    /// The current values in one line, shown under the title while the section is collapsed.
+    let summary: String?
     let onExpand: (() -> Void)?
     @ViewBuilder var content: Content
     @AppStorage private var open: Bool
 
-    init(_ title: String, collapsed: Bool = false, onExpand: (() -> Void)? = nil, @ViewBuilder content: () -> Content) {
+    init(_ title: String, collapsed: Bool = false, tag: String? = nil, summary: String? = nil, onExpand: (() -> Void)? = nil,
+         @ViewBuilder content: () -> Content) {
         self.title = title
+        self.tag = tag
+        self.summary = summary
         self.onExpand = onExpand
         self.content = content()
         _open = AppStorage(wrappedValue: !collapsed, "panel." + title)
@@ -119,11 +138,20 @@ struct Panel<Content: View>: View {
                 if open { onExpand?() }
             } label: {
                 HStack(spacing: 8) {
-                    Rectangle().fill(Theme.accent).frame(width: 3, height: 15)
-                    Text(title.uppercased())
-                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                        .tracking(1.4)
-                        .foregroundStyle(Theme.text)
+                    Rectangle().fill(Theme.accent).frame(width: 3, height: !open && summary != nil ? 32 : 15)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(title.uppercased())
+                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .tracking(1.4)
+                                .foregroundStyle(Theme.text)
+                            if let tag { Text(tag).font(.system(size: 12.5)).foregroundStyle(Theme.heading) }
+                        }
+                        if !open, let summary {
+                            Text(summary).font(.system(size: 12.5)).foregroundStyle(Theme.heading)
+                                .lineLimit(1).truncationMode(.tail)
+                        }
+                    }
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))

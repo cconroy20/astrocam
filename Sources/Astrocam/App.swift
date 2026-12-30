@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// scene in ASTRO_SCENE2 and takes a frame there too; ASTRO_OPEN=file.fits opens a file;
     /// ASTRO_STAR=x,y measures a star; ASTRO_BOX=x,y,w,h draws a box; ASTRO_SUBFRAME=1 makes the box the readout
     /// region; ASTRO_LOOP=1 starts a loop in each tab that has a camera. The measurement hooks act on the tab
-    /// in front. ASTRO_TAB=N brings tab N (from 0) to the front before the snapshot.
+    /// in front. ASTRO_TAB=N brings tab N (from 0) to the front before the snapshot. ASTRO_ERROR=text shows a test error.
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         if let t = env["ASTRO_TEST"] { MainActor.assumeIsolated { runShutdownTest(t) }; return }
@@ -142,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if env["ASTRO_SUBFRAME"] != nil { m.useBoxAsSubframe() }
                 if env["ASTRO_SUBFRAME"] == "2" { m.expose() }
+                if let e = env["ASTRO_ERROR"] { m.injectError(e) }
                 if let st = env["ASTRO_STRETCH"], let s = Stretch(rawValue: st) { m.stretch = s }
             }
         }
@@ -215,8 +216,15 @@ struct EmptyTabs: View {
     var body: some View {
         VStack(spacing: 10) {
             Text("No camera found").font(.system(size: 16.5, weight: .semibold)).foregroundStyle(Theme.text)
-            Text("Plug in an Atik or Chameleon camera and a tab opens. The simulator needs no camera.")
+            Text("Plug in an Atik, ZWO or Chameleon camera and a tab opens. The simulator needs no camera.")
                 .font(.system(size: 13.5)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("If the camera does not appear:").foregroundStyle(Theme.text)
+                Text("· Quit SpinView, ASIStudio and other camera programs. Only one program can hold a camera.")
+                Text("· Check the cable and the port. The Chameleon needs a USB 3 port.")
+                Text("· A cooled camera needs its 12 V supply for cooling.")
+            }
+            .font(.system(size: 12.5)).foregroundStyle(.secondary).padding(.vertical, 6)
             if let note = ZWOSDK.unavailableNote {
                 Text(note).font(.system(size: 12.5)).foregroundStyle(.secondary)
             }
@@ -275,7 +283,8 @@ struct TabChip: View {
         .overlay(alignment: .trailing) { Rectangle().fill(Theme.rule).frame(width: 1) }
         .contentShape(Rectangle())
         .onTapGesture { sessions.activate(model) }
-        .help(model.props.map { "\($0.manufacturer) \($0.model), serial \($0.serial), \($0.driver.label)" } ?? model.title)
+        .help(model.props.map { "\($0.manufacturer) \($0.model), serial \($0.serial), \($0.driver.label)" }
+              ?? model.device.map { "\($0.name), serial \($0.serial.isEmpty ? "unknown" : $0.serial), \($0.driver.label)" } ?? model.title)
     }
 }
 
@@ -304,6 +313,30 @@ struct StatusDot: View {
     }
 }
 
+/// A short, non-modal error over the top of the image. It goes after a few seconds, or at the x. The log keeps the message.
+struct ErrorBanner: View {
+    @ObservedObject var model: CameraModel
+    var body: some View {
+        if let text = model.banner {
+            HStack(alignment: .top, spacing: 10) {
+                Rectangle().fill(Theme.warn).frame(width: 3)
+                Text(text).font(.system(size: 13)).foregroundStyle(Theme.text)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("see log").font(.system(size: 12.5)).foregroundStyle(Theme.accent)
+                Button { model.dismissBanner() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Dismiss")
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.trailing, 10).padding(.vertical, 8)
+            .background(Theme.paper.opacity(0.96))
+            .overlay(Rectangle().strokeBorder(Theme.warn.opacity(0.6), lineWidth: 1))
+            .padding(10)
+            .transition(.opacity)
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: CameraModel
     var body: some View {
@@ -313,6 +346,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 ImageToolbar(model: model)
                 ImageCanvas(model: model).clipped()
+                    .overlay(alignment: .top) { ErrorBanner(model: model) }
                 StatusBar(model: model, pointer: model.pointer)
             }
             Rectangle().fill(Theme.rule).frame(width: 1)
@@ -528,7 +562,11 @@ struct StatusBar: View {
                     Text("x \(model.length(sx))   y \(model.length(sy))   value \(p.value)").font(.system(size: 13, design: .monospaced))
                 }
             }
-            Spacer()
+            if !model.hintSeen && model.star == nil && model.box == nil && model.frame != nil {
+                Text("Click a star to measure FWHM · Shift-drag for a box · double-click to fit")
+                    .foregroundStyle(Theme.heading).lineLimit(1).truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
             if let m = model.star {
                 // The number to watch while focusing.
                 Text("FWHM \(model.length(m.fwhm * Double(model.frame?.binX ?? 1), decimals: 2))")
@@ -538,18 +576,20 @@ struct StatusBar: View {
             if model.processingBackground {
                 ProgressView().controlSize(.small).help("Removing the background")
             }
-            if model.running { Text(model.looping ? "looping" : "exposing").foregroundStyle(Theme.accent) }
-            Segmented(selection: $model.units, options: LengthUnit.allCases.map { ($0, $0.label) })
-                .help("Units for positions and sizes on the image: sensor pixels, microns on the sensor, or arcseconds on the sky")
+            if model.running {
+                Text(model.looping ? "looping" : "exposing")
+                    .font(.system(size: 13, weight: .regular)).foregroundStyle(Theme.accent)
+            }
             if model.units == .um && model.pixelMicrons == nil {
                 Text("no pixel size").foregroundStyle(Theme.warn).help("Neither the camera nor the file gives a pixel size, so lengths stay in pixels")
             }
-            if model.units == .arcsec {
-                NumberField(title: "″/px", value: $model.plateScale, width: 64,
-                            format: .number.precision(.fractionLength(0...4)).grouping(.never))
-                    .help("Plate scale: arcseconds per sensor pixel, for this camera and lens. Until it is set, lengths stay in pixels.")
-                Text("″/px").foregroundStyle(model.plateScale > 0 ? Color.secondary : Theme.warn)
-            }
+            NumberField(title: "″/px", value: $model.plateScale, width: 64,
+                        format: .number.precision(.fractionLength(0...4)).grouping(.never), live: false)
+                .help("Plate scale: arcseconds per sensor pixel, for this camera and lens. Enter it to use arcseconds.")
+            Text("″/px").foregroundStyle(model.plateScale > 0 ? Color.secondary : Theme.heading)
+            Segmented(selection: $model.units, options: LengthUnit.allCases.map { ($0, $0.label) },
+                      unavailable: model.plateScale > 0 ? [:] : [.arcsec: "Enter a plate scale first"])
+                .help("Units for positions and sizes on the image: sensor pixels, microns on the sensor, or arcseconds on the sky")
         }
         .font(.system(size: 13))
         .padding(.horizontal, 10)

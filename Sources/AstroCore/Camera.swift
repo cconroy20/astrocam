@@ -215,6 +215,8 @@ public protocol CameraBackend: AnyObject {
     /// The next frame of a live stream, or nil when none arrived within `timeout` seconds.
     func nextFrame(timeout: Double) throws -> Frame?
     func stopLive()
+    /// Frames lost in the current stream (the camera or the USB link could not keep up); 0 when not known.
+    var droppedFrames: Int { get }
     /// Thread-safe. May be called from any thread while another call on this camera is running on its queue.
     /// Makes blocking waits inside begin/poll/finish/nextFrame return promptly (throwing CameraError("canceled")
     /// or returning nil/idle), and is cleared by the next begin or startLive.
@@ -242,6 +244,7 @@ public final class CancelFlag: @unchecked Sendable {
 }
 
 public extension CameraBackend {
+    var droppedFrames: Int { 0 }
     func cancel() {}
     /// Warnings the backend has noted since the last call, for the app's log. Thread-safe.
     func takeWarnings() -> [String] { [] }

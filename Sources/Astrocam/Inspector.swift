@@ -140,10 +140,11 @@ struct Histogram: View {
                     .offset(x: xOf(v) - 4.5)
                 }
                 HStack {
-                    Text(String(format: "%.0f", lo2)); Spacer(); Text(String(format: "%.0f", hi2))
+                    Text(String(format: "plot %.0f", lo2)); Spacer(); Text(String(format: "%.0f plot", hi2))
                 }
                 .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
                 .offset(y: h + 1)
+                .help("The range of values the histogram plots. The black and white levels are the orange lines.")
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -188,7 +189,8 @@ struct FramePanel: View {
     var body: some View {
         Panel("Frame stats") {
             if let f = model.frame, let s = model.stats {
-                Text(model.sourceName.isEmpty ? "\(f.kind.label) · \(String(format: "%g", f.exposure)) s" : model.sourceName)
+                Text(model.sourceName.isEmpty
+                     ? (f.runIndex > 0 ? "Frame \(f.runIndex) · " : "") + "\(f.kind.label) · \(CameraModel.timeLabel(f.exposure))" : model.sourceName)
                     .font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Readout("Size", "\(f.width) × \(f.height)" + (f.binX > 1 ? ", bin \(f.binX)" : ""))
                 if f.x != 0 || f.y != 0 || f.width * f.binX != (model.props?.width ?? f.width * f.binX) {

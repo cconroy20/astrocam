@@ -115,7 +115,7 @@ final class Sessions: ObservableObject {
     @discardableResult
     func openSimulator(scene: SimSceneKind? = nil) -> CameraModel {
         simulators += 1
-        let m = CameraModel(device: nil, key: "sim\(simulators)", title: simulators == 1 ? "Simulator" : "Simulator \(simulators)", scene: scene)
+        let m = CameraModel(device: nil, key: "sim\(simulators)", title: simulators == 1 ? "Simulated camera" : "Simulated camera \(simulators)", scene: scene)
         add(m)
         activate(m)
         if shuttingDown { m.shutdown(warm: false) } else { m.connect() }
