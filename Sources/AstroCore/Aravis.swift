@@ -116,6 +116,7 @@ public final class AravisCamera: CameraBackend {
 
     public init(device: DeviceInfo) throws {
         Aravis.configure()
+        DriverLock.aravis.lock(); defer { DriverLock.aravis.unlock() }       // not during a device-list scan
         guard let c = try gcall("open \(device.name)", { arv_camera_new(device.deviceID, $0) }) else {
             throw CameraError("could not open \(device.name)")
         }
@@ -141,6 +142,7 @@ public final class AravisCamera: CameraBackend {
     }
 
     public func close() {
+        DriverLock.aravis.lock(); defer { DriverLock.aravis.unlock() }
         teardown()
         if let p = parser { g_object_unref(UnsafeMutableRawPointer(p)); parser = nil }
         if let c = cam { g_object_unref(UnsafeMutableRawPointer(c)); cam = nil }
