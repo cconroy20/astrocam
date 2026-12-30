@@ -53,6 +53,8 @@ public struct CameraProperties: Sendable {
     public var adcBits = 0
     /// The USB link speed a camera reports, e.g. "SuperSpeed"; empty when it does not say.
     public var linkSpeed = ""
+    /// True when the camera has a mechanical shutter, so a dark or bias needs no cap on the lens.
+    public var hasShutter = false
     public var superSpeed: Bool { linkSpeed.isEmpty || linkSpeed.lowercased().contains("super") }
 }
 
@@ -115,6 +117,16 @@ public enum FrameKind: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
     public var label: String { rawValue.capitalized }
     public var closed: Bool { self == .dark || self == .bias }
+    /// The IMAGETYP value: the spelling MaxIm DL and N.I.N.A. write, which Siril and PixInsight match by keyword.
+    public var imageType: String {
+        switch self { case .light: "Light Frame"; case .dark: "Dark Frame"; case .bias: "Bias Frame"; case .flat: "Flat Field" }
+    }
+    /// The kind named by an IMAGETYP value in any common spelling ("Light", "LIGHT", "Dark Frame", "Flat Field", "Master Bias").
+    public init?(imageType: String) {
+        let t = imageType.trimmingCharacters(in: CharacterSet(charactersIn: "' ")).lowercased()
+        guard let k = FrameKind.allCases.first(where: { t.contains($0.rawValue) }) else { return nil }
+        self = k
+    }
 }
 
 /// One image as read out, with what is needed for the FITS header.
@@ -125,6 +137,10 @@ public struct Frame: Sendable {
     public var exposure = 0.0                            // seconds, as the camera reports it
     public var start = Date()
     public var kind: FrameKind = .light
+    /// Position in the run that made it (1-based, 0 when unknown) and the run's length (0 for a loop or when unknown).
+    public var runIndex = 0, runCount = 0
+    /// ZWO advanced settings at the time of the frame (from the cached telemetry, not read per frame).
+    public var zwo: ZWOState?
     public var temperature: Double?
     public var setpoint: Double?
     public var gain: GainState?
@@ -367,6 +383,7 @@ public final class AtikSDKCamera: CameraBackend {
             throw CameraError("Connected to a camera with serial \(sn), but this tab is for serial \(want). It was closed again.")
         }
         cameraFlags = Int(p.cameraflags); ccdFlags = Int(p.ccdflags)
+        properties.hasShutter = cameraFlags & 16 != 0
         _ = ArtemisSetPreview(h, false)
         _ = ArtemisHotPixelAutoRemoval(h, false)
     }

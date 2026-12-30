@@ -39,6 +39,7 @@ public struct ZWOState: Sendable {
     public var bandwidth = 100
     public var highSpeed = false, hardwareBin = false, antiDew = false
     public var flip = 0
+    public init() {}
 }
 
 let zwoErrorNames = ["OK", "invalid index", "invalid ID", "invalid control type", "camera closed", "camera removed",
@@ -234,7 +235,7 @@ public final class ZWOCamera: CameraBackend {
     // Live exposure change: frames that arrive before `liveSettleAt` may have started under the old exposure.
     private var liveSettleAt = Date.distantPast
     // Telemetry cache: the SDK answers each control with a USB transfer, so frames reuse a reading up to a second old.
-    private struct Telemetry { var at = Date.distantPast, temperature: Double?, coolerOn = false, gain: GainState?, egain: Double? }
+    private struct Telemetry { var at = Date.distantPast, temperature: Double?, coolerOn = false, gain: GainState?, egain: Double?, advanced: ZWOState? }
     private var telemetry = Telemetry()
     // Warm-up ramp, advanced by calls to cooling() and warmUp().
     private var warmTarget: Double?, warmStepAt = Date()
@@ -259,6 +260,7 @@ public final class ZWOCamera: CameraBackend {
                                       sdkVersion: 0, driver: .zwo, driverVersion: ZWOSDK.version,
                                       adcBits: Int(info.BitDepth),
                                       linkSpeed: info.IsUSB3Camera.rawValue == 1 ? (info.IsUSB3Host.rawValue == 1 ? "SuperSpeed" : "High-Speed (USB 3 camera on a USB 2 port)") : "High-Speed")
+        properties.hasShutter = info.MechanicalShutter.rawValue == 1
         do { try configure() } catch { ZWOSDK.close(o.id); open = false; throw error }
     }
 
@@ -434,20 +436,25 @@ public final class ZWOCamera: CameraBackend {
         return c
     }
 
-    public func advanced() -> AdvancedState {
-        var s = AdvancedState()
+    private func advancedState() -> ZWOState {
         var z = ZWOState()
         z.bandwidth = ctl(ASI_BANDWIDTHOVERLOAD) ?? 100
         z.highSpeed = (ctl(ASI_HIGH_SPEED_MODE) ?? 0) != 0
         z.hardwareBin = (ctl(ASI_HARDWARE_BIN) ?? 0) != 0
         z.flip = ctl(ASI_FLIP) ?? 0
         z.antiDew = (ctl(ASI_ANTI_DEW_HEATER) ?? 0) != 0
-        s.zwo = z
+        return z
+    }
+
+    public func advanced() -> AdvancedState {
+        var s = AdvancedState()
+        s.zwo = advancedState()
         return s
     }
 
     public func set(_ setting: AdvancedSetting) throws {
         guard open else { throw CameraError("camera not connected") }
+        telemetry.at = .distantPast        // the next frame reads the new settings
         switch setting {
         case .zwoBandwidth(let v):
             try setCtl(ASI_BANDWIDTHOVERLOAD, min(max(v, zcaps.bandwidthMin ?? 40), zcaps.bandwidthMax ?? 100), "USB bandwidth")
@@ -534,6 +541,7 @@ public final class ZWOCamera: CameraBackend {
         t.temperature = gettingTemperature()
         t.coolerOn = (ctl(ASI_COOLER_ON) ?? 0) != 0
         t.gain = try? gainState()
+        t.advanced = advancedState()
         // The SDK recomputes this with the gain.
         var p = ASI_CAMERA_INFO()
         if ASIGetCameraPropertyByID(id, &p) == 0, p.ElecPerADU > 0 { t.egain = Double(p.ElecPerADU) }
@@ -552,6 +560,7 @@ public final class ZWOCamera: CameraBackend {
         f.temperature = telemetry.temperature
         f.setpoint = telemetry.coolerOn ? setpoint : nil
         f.gain = telemetry.gain
+        f.zwo = telemetry.advanced
         if r.bin == 1, let e = telemetry.egain { f.egain = e }
         return f
     }

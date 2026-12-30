@@ -478,7 +478,8 @@ public final class SimulatedCamera: CameraBackend {
 
         // The scene, in electrons per pixel of the readout region.
         var e = [Double](repeating: 0, count: g.w * g.h)
-        switch scene.kind {
+        // A dark or bias is taken with the lens capped, as the Dark scene shows.
+        switch kind.closed ? SimSceneKind.dark : scene.kind {
         case .stars, .galaxies:
             // The sky brightens toward one corner, with a gentle curvature, as from moonlight or a nearby town.
             let sky = scene.sky * length, gr = scene.skyGradient / 100

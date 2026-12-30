@@ -48,8 +48,14 @@ public struct FrameMeta {
     public var object = ""
     public var observer = ""
     public var extra: [FITSCard] = []
-    public init(object: String = "", observer: String = "", extra: [FITSCard] = []) {
+    /// From the Save file panel: telescope and filter names, focal length in mm (0 when not set), and the plate
+    /// scale in arcseconds per sensor pixel (0 when not set).
+    public var telescope = "", filter = ""
+    public var focalLength = 0.0, plateScale = 0.0
+    public init(object: String = "", observer: String = "", extra: [FITSCard] = [],
+                telescope: String = "", filter: String = "", focalLength: Double = 0, plateScale: Double = 0) {
         self.object = object; self.observer = observer; self.extra = extra
+        self.telescope = telescope; self.filter = filter; self.focalLength = focalLength; self.plateScale = plateScale
     }
 }
 
@@ -60,6 +66,22 @@ public enum FITS {
         f.timeZone = TimeZone(identifier: "UTC")
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
         return f
+    }()
+
+    static let utcSeconds: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f
+    }()
+
+    /// The app's name and version for SWCREATE: "Astrocam 1.0 (build 42)", or "Astrocam dev" outside the app bundle.
+    static let software: String = {
+        let info = Bundle.main.infoDictionary
+        guard let v = info?["CFBundleShortVersionString"] as? String, !v.isEmpty else { return "Astrocam dev" }
+        if let b = info?["CFBundleVersion"] as? String, !b.isEmpty { return "Astrocam \(v) (build \(b))" }
+        return "Astrocam \(v)"
     }()
 
     /// A header date such as '2026-12-29T03:14:15.926', with or without the fraction.
@@ -84,11 +106,19 @@ public enum FITS {
             FITSCard("BSCALE", .int(1)),
             FITSCard("ROWORDER", .string("TOP-DOWN"), "first row is the top of the image"),
             FITSCard("DATE-OBS", .string(utc.string(from: f.start)), "UTC at exposure start"),
+            FITSCard("DATE-END", .string(utc.string(from: f.start.addingTimeInterval(f.exposure))), "UTC at exposure end"),
+            FITSCard("MJD-OBS", .double(f.start.timeIntervalSince1970 / 86400 + 40587, 6), "Modified Julian Date at exposure start"),
+            FITSCard("DATE", .string(utcSeconds.string(from: Date())), "UTC, file written"),
             FITSCard("EXPTIME", .double(f.exposure, 4), "s"),
-            FITSCard("IMAGETYP", .string(f.kind.label)),
+            FITSCard("IMAGETYP", .string(f.kind.imageType), "frame type"),
         ]
+        if f.runIndex > 0 { c.append(FITSCard("FRAMENUM", .int(f.runIndex), "frame number in this run, from 1")) }
+        if f.runCount > 0 { c.append(FITSCard("SEQCOUNT", .int(f.runCount), "frames in this sequence")) }
         if !meta.object.isEmpty { c.append(FITSCard("OBJECT", .string(meta.object))) }
         if !meta.observer.isEmpty { c.append(FITSCard("OBSERVER", .string(meta.observer))) }
+        if !meta.telescope.isEmpty { c.append(FITSCard("TELESCOP", .string(meta.telescope))) }
+        if !meta.filter.isEmpty { c.append(FITSCard("FILTER", .string(meta.filter))) }
+        if meta.focalLength > 0 { c.append(FITSCard("FOCALLEN", .double(meta.focalLength, 1), "mm")) }
         let cam = f.camera
         c += [
             FITSCard("INSTRUME", .string(cam.model.isEmpty ? "unknown camera" : cam.model)),
@@ -121,13 +151,28 @@ public enum FITS {
         if let b = f.blackLevel { c.append(FITSCard("BLKLEVEL", .double(b, 3), "percent")) }
         if let t = f.deviceTemperature { c.append(FITSCard("DEVTEMP", .double(t, 1), "C, camera body")) }
         if f.mirrorX || f.mirrorY { c.append(FITSCard("MIRROR", .string((f.mirrorX ? "X" : "") + (f.mirrorY ? "Y" : "")), "image mirrored in the camera")) }
-        if f.kind.closed && cam.driver != .aravis { c.append(FITSCard("COMMENT", nil, "No shutter: the lens must be capped for a dark or bias.")) }
+        if let z = f.zwo {
+            c += [FITSCard("MIRROR", .string(["NONE", "X", "Y", "XY"][min(max(z.flip, 0), 3)]), "ZWO flip: none, X, Y or XY"),
+                  FITSCard("HWBIN", .bool(z.hardwareBin), "hardware binning"),
+                  FITSCard("HISPEED", .bool(z.highSpeed), "high-speed mode"),
+                  FITSCard("USBBW", .int(z.bandwidth), "USB bandwidth, percent")]
+        }
+        if meta.plateScale > 0 {
+            c.append(FITSCard("PIXSCALE", .double(meta.plateScale * Double(f.binX), 4), "arcsec/pixel, from the plate scale set"))
+        } else if meta.focalLength > 0, cam.pixelX > 0 {
+            c.append(FITSCard("PIXSCALE", .double(206.265 * cam.pixelX * Double(f.binX) / meta.focalLength, 4),
+                              "arcsec/pixel, from pixel size and FOCALLEN"))
+        }
+        if f.real != nil { c.append(FITSCard("HISTORY", nil, "Background removed: values are processed, not raw.")) }
+        if f.kind.closed && !cam.hasShutter { c.append(FITSCard("COMMENT", nil, "No shutter: the lens must be capped for a dark or bias.")) }
         c += meta.extra
-        c.append(FITSCard("SWCREATE", .string("Astrocam (Swift)"), "software"))
+        c.append(FITSCard("SWCREATE", .string(software), "software"))
         if cam.driver == .atik { c.append(FITSCard("SDKVER", .int(cam.sdkVersion), "Atik SDK version")) }
         if cam.driver == .zwo { c.append(FITSCard("SDKVER", .string(cam.driverVersion), "ZWO ASI SDK version")) }
         if cam.driver == .aravis { c.append(FITSCard("ARAVIS", .string(cam.driverVersion), "Aravis version")) }
-        return c
+        // One card per keyword (COMMENT and HISTORY may repeat): the first wins.
+        var seen = Set<String>()
+        return c.filter { $0.key == "COMMENT" || $0.key == "HISTORY" || seen.insert($0.key).inserted }
     }
 
     public static func data(_ f: Frame, meta: FrameMeta = FrameMeta()) -> Data {
@@ -170,7 +215,17 @@ public enum FITS {
                 if key == "END" { done = true; break }
                 if card.dropFirst(8).hasPrefix("= ") {
                     var v = String(card.dropFirst(10))
-                    if let slash = v.range(of: " /"), !v.trimmingCharacters(in: .whitespaces).hasPrefix("'") { v = String(v[..<slash.lowerBound]) }
+                    let t = v.drop(while: { $0 == " " })
+                    if t.hasPrefix("'") {
+                        // A string ends at the first single quote that is not doubled; a comment may follow it.
+                        var chars = Array(t.dropFirst()), i = 0, end = chars.count
+                        while i < chars.count {
+                            if chars[i] == "'" { if i + 1 < chars.count && chars[i + 1] == "'" { i += 2; continue }; end = i; break }
+                            i += 1
+                        }
+                        chars = Array(chars[..<end])
+                        v = "'" + String(chars).replacingOccurrences(of: "''", with: "'") + "'"
+                    } else if let slash = v.range(of: " /") { v = String(v[..<slash.lowerBound]) }
                     header[key] = v.trimmingCharacters(in: .whitespaces)
                 }
             }

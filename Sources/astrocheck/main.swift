@@ -219,6 +219,28 @@ do {
             print(String(format: "star at (%.2f, %.2f)  FWHM %.2f px  HFD %.2f px  peak %.0f  sky %.0f  SNR %.0f  saturated %@",
                          m.x, m.y, m.fwhm, m.hfd, m.peak, m.sky, m.snr, m.saturated ? "yes" : "no"))
         }
+        // One file of each frame type: IMAGETYP round trip, 80-character cards and one card per keyword.
+        let dir = NSTemporaryDirectory()
+        for (n, kind) in FrameKind.allCases.enumerated() {
+            var g = f
+            g.kind = kind; g.runIndex = n + 1; g.runCount = 4
+            var z = ZWOState(); z.bandwidth = 80; z.highSpeed = true; z.flip = 3
+            g.zwo = z
+            let meta = FrameMeta(object: kind == .light ? "M42" : "", telescope: "Test 80/480", filter: "L", focalLength: 480, plateScale: 0)
+            let fileURL = URL(fileURLWithPath: dir + "astrocheck_\(kind.label).fits")
+            try FITS.write(g, to: fileURL, meta: meta)
+            let raw = try Data(contentsOf: fileURL)
+            var keys: [String] = [], pos = 0, ended = false
+            while !ended && pos + 80 <= raw.count {
+                let card = String(decoding: raw[pos..<pos + 80], as: UTF8.self)
+                let key = card.prefix(8).trimmingCharacters(in: .whitespaces)
+                if key == "END" { ended = true } else if key != "COMMENT" && key != "HISTORY" { keys.append(key) }
+                pos += 80
+            }
+            let r = try FITS.read(fileURL)
+            let ok = ended && Set(keys).count == keys.count && raw.count % 2880 == 0 && r.header["IMAGETYP"].flatMap(FrameKind.init(imageType:)) == kind
+            print("\(kind.label): IMAGETYP \(r.header["IMAGETYP"] ?? "?")  FRAMENUM \(r.header["FRAMENUM"] ?? "?")  \(ok ? "header ok" : "HEADER BAD")  \(fileURL.path)")
+        }
         let t0 = Date()
         let s = ImageStats.compute(f)
         let t1 = Date()
