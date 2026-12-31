@@ -182,6 +182,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let b = env["ASTRO_BOX"]?.split(separator: ",").compactMap({ Int($0) }), b.count == 4 {
                     m.box = PixelRect(x: b[0], y: b[1], width: b[2], height: b[3])
+                    // ASTRO_BOXSTATS=out.png draws the box's Stats popover into a PNG as well.
+                    if let bp = env["ASTRO_BOXSTATS"] {
+                        let r = ImageRenderer(content: BoxStatsPopover(model: m).environment(\.colorScheme, .dark))
+                        r.scale = 2
+                        if let cg = r.cgImage {
+                            try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: bp))
+                        }
+                    }
                 }
                 if env["ASTRO_SUBFRAME"] != nil { m.useBoxAsSubframe() }
                 if env["ASTRO_SUBFRAME"] == "2" { m.expose() }

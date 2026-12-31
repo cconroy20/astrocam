@@ -216,6 +216,7 @@ struct FramePanel: View {
 struct BoxPanel: View {
     @ObservedObject var model: CameraModel
     @ObservedObject private var live: StatsState
+    @State private var showStats = false
     init(model: CameraModel) { self.model = model; live = model.statsState }
     var body: some View {
         Panel("Box") {
@@ -231,7 +232,12 @@ struct BoxPanel: View {
                 Readout("Median", String(format: "%.0f", s.median))
                 Readout("Std dev", String(format: "%.2f", s.std))
                 Readout("Min / max", "\(s.min) / \(s.max)")
-                Button("Clear") { model.box = nil }.buttonStyle(ChipStyle())
+                HStack(spacing: 6) {
+                    Button("Stats") { showStats.toggle() }.buttonStyle(ChipStyle(selected: showStats))
+                        .help("A histogram of the counts in the box, with its statistics")
+                        .popover(isPresented: $showStats, arrowEdge: .leading) { BoxStatsPopover(model: model) }
+                    Button("Clear") { showStats = false; model.box = nil }.buttonStyle(ChipStyle())
+                }
             }
         }
     }
