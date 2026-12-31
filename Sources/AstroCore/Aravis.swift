@@ -125,6 +125,7 @@ public final class AravisCamera: CameraBackend {
     private var frameFloor: UInt64?                      // frames with an id at or below this were triggered earlier
     private var staleRisk = false                        // a retrigger may have left a second frame in flight
     private var chunkUntrusted = false                   // the chunk values disagree with the read-back ones: use the frame status only
+    private var chunksUnreadable = false                 // a frame came in a chunk layout Aravis cannot take an image from
     private var lastGood = Date()                        // live: when a frame last matched the settings
     var dead = false                             // the camera stopped answering: skip register writes when closing
     private var aliveAt = Date.distantPast, aliveValue = true
@@ -315,6 +316,14 @@ public final class AravisCamera: CameraBackend {
     private func setupChunks() {
         chunkUntrusted = false                              // judged afresh for each acquisition
         guard let c = cam, isFeature("ChunkModeActive"), isFeature("ChunkSelector"), isFeature("ChunkEnable") else { return }
+        // Aravis takes the image out of a chunked GigE Vision frame only in the extended layout of GigE Vision 2.0;
+        // in the older one the frame arrives complete with no image in it (the mvBlueCOUGAR-X does this by default).
+        // A camera that cannot send the extended layout keeps its chunks off.
+        if chunksUnreadable || (isGigE && !extendedChunks(c)) {
+            _ = gtry { arv_camera_set_boolean(c, "ChunkModeActive", 0, $0) }
+            chunkExposure = false; chunkGain = false
+            return
+        }
         guard gtry({ arv_camera_set_boolean(c, "ChunkModeActive", 1, $0) }) != nil else { return }
         func enable(_ name: String) -> Bool {
             isFeature("Chunk" + name)                          // the parser reads this feature by name
@@ -324,6 +333,17 @@ public final class AravisCamera: CameraBackend {
         chunkExposure = enable("ExposureTime")
         chunkGain = caps.hasGain || isFeature("Gain") ? enable("Gain") : false
         if (chunkExposure || chunkGain) && parser == nil { parser = arv_camera_create_chunk_parser(c) }
+    }
+
+    /// Asks a GigE Vision camera for the extended chunk layout on stream channel 0, if it can send it. The bit is the
+    /// last of the channel's capability register (SCC, 0x0D20) and of its configuration register (SCCFG, 0x0D24).
+    private func extendedChunks(_ c: UnsafeMutablePointer<ArvCamera>) -> Bool {
+        guard let dev = arv_camera_get_device(c) else { return false }
+        var cap: UInt32 = 0, cfg: UInt32 = 0
+        guard gtry({ arv_device_read_register(dev, 0x0D20, &cap, $0) }) != nil, cap & 1 != 0,
+              gtry({ arv_device_read_register(dev, 0x0D24, &cfg, $0) }) != nil else { return false }
+        if cfg & 1 != 0 { return true }
+        return gtry({ arv_device_write_register(dev, 0x0D24, cfg | 1, $0) }) != nil
     }
 
     /// The exposure time (seconds) and gain (dB) the camera reports for a frame, when it attaches them.
@@ -740,6 +760,7 @@ public final class AravisCamera: CameraBackend {
 
     private func startAcquisition(continuous: Bool) throws {
         let c = try c()
+        if chunksUnreadable && (chunkExposure || chunkGain) { setupChunks() }      // chunks off before this acquisition
         try gcall("acquisition mode") {
             arv_camera_set_acquisition_mode(c, continuous ? ARV_ACQUISITION_MODE_CONTINUOUS : ARV_ACQUISITION_MODE_SINGLE_FRAME, $0)
         }
@@ -958,7 +979,14 @@ public final class AravisCamera: CameraBackend {
         let w = Int(arv_buffer_get_image_width(b)), h = Int(arv_buffer_get_image_height(b))
         let fmt = UInt32(arv_buffer_get_image_pixel_format(b))
         var size = 0
-        guard w > 0, h > 0, let raw = arv_buffer_get_image_data(b, &size) else { throw CameraError("empty frame") }
+        guard w > 0, h > 0, let raw = arv_buffer_get_image_data(b, &size) else {
+            let type = arv_buffer_get_payload_type(b)
+            if type == ARV_BUFFER_PAYLOAD_TYPE_CHUNK_DATA {
+                chunksUnreadable = true                         // the next acquisition starts with chunks off
+                throw CameraError("the camera sent the frame in a chunk layout Aravis cannot read; chunk data is now off")
+            }
+            throw CameraError("empty frame (payload type \(type.rawValue))")
+        }
         let n = w * h
         let src = raw.assumingMemoryBound(to: UInt8.self)
         var out = [UInt16](repeating: 0, count: n)

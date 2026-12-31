@@ -136,7 +136,7 @@ The Moravian backend was written from the SDK header without a camera attached. 
 
 ## GigE Vision notes
 
-Astrocam runs GigE Vision cameras through Aravis, with the same code as the Chameleon. The first one is the Balluff (Matrix Vision) mvBlueCOUGAR-X, also sold as BVS CA-GX. It has been checked only against Aravis's fake GigE camera, not on hardware.
+Astrocam runs GigE Vision cameras through Aravis, with the same code as the Chameleon. The first one is the Balluff (Matrix Vision) mvBlueCOUGAR-X, also sold as BVS CA-GX. An mvBlueCOUGAR-X102kG has run on hardware: discovery, connection by address, single exposures, live view at 49 frames/s, and the Mono8, Mono12 and Mono16 formats. With chunk data on, this camera sends frames in the older GigE Vision chunk layout by default. Aravis takes no image from that layout. At connection Astrocam asks each GigE Vision camera for the extended chunk layout of GigE Vision 2.0 and keeps chunk data off for a camera that cannot send the extended layout.
 
 Network discovery is off by default. The first broadcast makes macOS ask for Local Network access, and a user with USB cameras only should never see that prompt. Camera, Look for Network (GigE) Cameras turns the search on. Found cameras open in tabs like USB cameras. The network scan runs on its own queue, so a slow reply never delays the USB cameras. With the setting off, the app sends nothing on the network.
 
@@ -177,7 +177,7 @@ For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` dr
 - The ZWO path was run with one camera. Two ZWO cameras, and hot-plugging one while another is open, were not tried. The SDK's camera index can change when the list changes, which the app handles by matching serial numbers when it opens a camera.
 - The Moravian backend has not run on a camera. See `HARDWARE_TESTS.md`.
 - The Atik camera was run open to room light, which saturates the whole sensor. A frame of a real scene through the Atik has not been checked in this app.
-- Hardware triggers on Aravis cameras (Chameleon and GigE Vision) were run only against Aravis's fake camera, which has one input line and one edge. Level triggers, the output line and the listed features have not run on a camera. Color cameras give raw Bayer data, with no debayering in the app. GigE Vision cameras were run only against Aravis's fake camera.
+- Hardware triggers on Aravis cameras (Chameleon and GigE Vision) were run only against Aravis's fake camera, which has one input line and one edge. Level triggers, the output line and the listed features have not run on a camera. Color cameras give raw Bayer data, with no debayering in the app. On the mvBlueCOUGAR-X, binning, regions, stored settings, triggers and unplugging have not been checked.
 - Background removal treats 65535 as saturated, so on 8-bit and 12-bit frames it does not keep saturated pixels at full scale.
 - The app is not signed, so the first launch needs the steps under Install for collaborators.
 - The app has not been run on macOS 14 or 15. The minimum versions in the binaries say it should run on 14, and ZWO cameras should need 15 at most.

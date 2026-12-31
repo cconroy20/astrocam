@@ -613,7 +613,8 @@ final class CameraModel: ObservableObject {
                     guard !self.closed else { return }
                     self.busy = false
                     self.lastError = true
-                    let msg = "Could not connect: \(error.localizedDescription). Quit other camera programs, check the cable and try Connect again."
+                    let detail = error.localizedDescription
+                    let msg = "Could not connect: \(detail)\(detail.hasSuffix(".") ? "" : ".") Quit other camera programs, check the cable and try Connect again."
                     self.connectError = msg
                     self.note(msg, error: true)
                 }
