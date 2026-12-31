@@ -221,27 +221,22 @@ public enum Render {
         return t
     }
 
-    /// An image of real values through a table from `realLUT`.
+    /// An image of real values through a table from `realLUT`. With `reduce` k > 1 the image is 1/k the size:
+    /// each pixel is the average of the display bytes of a k × k block (the stretch first, then the average).
     public static func image(real v: [Float], width: Int, height: Int, black: Double, white: Double,
-                             table: [UInt8], map: ColorMap = .gray) -> CGImage? {
+                             table: [UInt8], map: ColorMap = .gray, reduce k: Int = 1) -> CGImage? {
         let n = width * height
         guard v.count == n, table.count == realSteps else { return nil }
-        var index = [UInt8](repeating: 0, count: n)
-        let b = Float(black), k = Float(realSteps - 1) / Float(Swift.max(white - black, 1e-6)), top = Float(realSteps - 1)
-        v.withUnsafeBufferPointer { p in
+        let b = Float(black), scale = Float(realSteps - 1) / Float(Swift.max(white - black, 1e-6)), top = Float(realSteps - 1)
+        return v.withUnsafeBufferPointer { p in
             table.withUnsafeBufferPointer { t in
-                index.withUnsafeMutableBufferPointer { o in
-                    let pp = p.baseAddress!, tp = t.baseAddress!, op = o.baseAddress!
-                    DispatchQueue.concurrentPerform(iterations: height) { y in
-                        for i in (y * width)..<((y + 1) * width) {
-                            let j = Swift.min(Swift.max(((pp[i] - b) * k).rounded(), 0), top)
-                            op[i] = tp[j.isFinite ? Int(j) : 0]
-                        }
-                    }
+                let pp = p.baseAddress!, tp = t.baseAddress!
+                return render(width: width, height: height, reduce: k, palette: map == .gray ? nil : map.palette) { i in
+                    let j = Swift.min(Swift.max(((pp[i] - b) * scale).rounded(), 0), top)
+                    return tp[j.isFinite ? Int(j) : 0]
                 }
             }
         }
-        return make(index, width: width, height: height, components: 1, palette: map == .gray ? nil : map.palette)
     }
 
     /// An image of display data with the given levels and curve.
@@ -262,23 +257,57 @@ public enum Render {
         image(f.pixels, width: f.width, height: f.height, table: lut(black: black, white: white, stretch: stretch, invert: invert))
     }
 
-    public static func image(_ pixels: [UInt16], width: Int, height: Int, table: [UInt8], map: ColorMap = .gray) -> CGImage? {
-        let n = width * height
-        var index = [UInt8](repeating: 0, count: n)
-        pixels.withUnsafeBufferPointer { p in
+    public static func image(_ pixels: [UInt16], width: Int, height: Int, table: [UInt8], map: ColorMap = .gray,
+                             reduce k: Int = 1) -> CGImage? {
+        guard pixels.count == width * height, table.count == 65536 else { return nil }
+        return pixels.withUnsafeBufferPointer { p in
             table.withUnsafeBufferPointer { t in
-                index.withUnsafeMutableBufferPointer { o in
-                    for i in 0..<n { o[i] = t[Int(p[i])] }
+                let pp = p.baseAddress!, tp = t.baseAddress!
+                // Gray draws the bytes directly; a color map draws the same bytes through an indexed color space.
+                return render(width: width, height: height, reduce: k, palette: map == .gray ? nil : map.palette) { i in tp[Int(pp[i])] }
+            }
+        }
+    }
+
+    /// The display bytes of a frame, rows split across the cores. With `k` > 1 each output pixel is the rounded
+    /// average of the bytes of a k × k block of the frame (smaller at the right and bottom edges), and the image
+    /// is ceil(width / k) by ceil(height / k). `byte(i)` is the display byte of the frame's pixel i.
+    @inline(__always)
+    private static func render(width: Int, height: Int, reduce k: Int, palette: [(UInt8, UInt8, UInt8)]?,
+                               byte: (Int) -> UInt8) -> CGImage? {
+        let k = Swift.max(1, k)
+        let ow = (width + k - 1) / k, oh = (height + k - 1) / k
+        guard let out = malloc(ow * oh)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        if k == 1 {
+            DispatchQueue.concurrentPerform(iterations: height) { y in
+                for x in 0..<width { out[y * width + x] = byte(y * width + x) }
+            }
+        } else {
+            DispatchQueue.concurrentPerform(iterations: oh) { oy in
+                let y0 = oy * k, y1 = Swift.min(height, y0 + k)
+                for ox in 0..<ow {
+                    let x0 = ox * k, x1 = Swift.min(width, x0 + k)
+                    var sum = 0
+                    for y in y0..<y1 { for x in x0..<x1 { sum += Int(byte(y * width + x)) } }
+                    let area = (y1 - y0) * (x1 - x0)
+                    out[oy * ow + ox] = UInt8((sum + area / 2) / area)
                 }
             }
         }
-        // Gray draws the bytes directly; a color map draws the same bytes through an indexed color space.
-        return make(index, width: width, height: height, components: 1, palette: map == .gray ? nil : map.palette)
+        return make(owned: out, width: ow, height: oh, components: 1, palette: palette)
     }
 
-    private static func make(_ bytes: [UInt8], width: Int, height: Int, components: Int,
-                             palette: [(UInt8, UInt8, UInt8)]? = nil) -> CGImage? {
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+    /// Wraps malloc'd bytes, which the image frees, with no copy.
+    private static func make(owned bytes: UnsafeMutablePointer<UInt8>, width: Int, height: Int, components: Int,
+                             palette: [(UInt8, UInt8, UInt8)]?) -> CGImage? {
+        guard let provider = CGDataProvider(dataInfo: nil, data: bytes, size: width * height * components,
+                                            releaseData: { _, p, _ in free(UnsafeMutableRawPointer(mutating: p)) })
+        else { free(bytes); return nil }
+        return makeImage(provider, width: width, height: height, components: components, palette: palette)
+    }
+
+    private static func makeImage(_ provider: CGDataProvider, width: Int, height: Int, components: Int,
+                                  palette: [(UInt8, UInt8, UInt8)]? = nil) -> CGImage? {
         var space = components == 1 ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB()
         if let palette {
             let flat = palette.flatMap { [$0.0, $0.1, $0.2] }

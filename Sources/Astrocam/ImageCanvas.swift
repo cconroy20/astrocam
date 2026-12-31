@@ -109,24 +109,36 @@ final class CanvasView: NSView {
         let x0 = max(0, floor(tl.x)), y0 = max(0, floor(tl.y))
         let x1 = min(CGFloat(d.width), ceil(br.x)), y1 = min(CGFloat(d.height), ceil(br.y))
         if x1 > x0 && y1 > y0 {
-            // Draw only the visible part of the full-resolution frame.
+            // Draw only the visible part of the image. At a low zoom the image is a reduced one, 1/level of
+            // the frame's size, so a 61 MP frame is not stretched and resampled on every redraw.
             let device = scale * (window?.backingScaleFactor ?? 2)
             let img = d.image
-            let crop = CGRect(x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1)
+            let lv = CGFloat(d.level)
+            let crop = CGRect(x: floor(x0 / lv), y: floor(y0 / lv), width: ceil((x1 - x0) / lv) + 1, height: ceil((y1 - y0) / lv) + 1)
                 .intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height))
             if let part = img.cropping(to: crop) {
-                let dest = CGRect(x: origin.x + crop.minX * scale, y: origin.y + crop.minY * scale,
-                                  width: crop.width * scale, height: crop.height * scale)
+                let dest = CGRect(x: origin.x + crop.minX * lv * scale, y: origin.y + crop.minY * lv * scale,
+                                  width: crop.width * lv * scale, height: crop.height * lv * scale)
                 ctx.saveGState()
-                ctx.interpolationQuality = device >= 1 ? .none : .medium
+                ctx.interpolationQuality = device * lv >= 1 ? .none : .medium
                 // The view is flipped; CGImage draws with row 0 at the bottom, so flip it back.
                 ctx.translateBy(x: dest.minX, y: dest.maxY)
                 ctx.scaleBy(x: 1, y: -1)
                 ctx.draw(part, in: CGRect(x: 0, y: 0, width: dest.width, height: dest.height))
                 ctx.restoreGState()
             }
+            wantLevel(device)
         }
         drawOverlays(ctx, d)
+    }
+
+    /// Asks the model for the reduction that suits the zoom: the largest power of two, up to 16, that still leaves
+    /// at least one image pixel per screen pixel. Done after drawing, so a zoom is never held up by a render.
+    private func wantLevel(_ device: CGFloat) {
+        var k = 1
+        while k < 16 && CGFloat(k * 2) * device <= 1 { k *= 2 }
+        guard let m = model, m.displayLevel != k else { return }
+        DispatchQueue.main.async { [weak m] in m?.requestLevel(k) }
     }
 
     private func drawOverlays(_ ctx: CGContext, _ d: DisplayImage) {

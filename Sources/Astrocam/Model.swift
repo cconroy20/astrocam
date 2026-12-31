@@ -76,8 +76,9 @@ struct LogLine: Identifiable {
 /// What the display shows: the 8-bit image at full size and at 1/2, 1/4 and 1/8, for fast drawing zoomed out.
 struct DisplayImage {
     let version: Int
-    let image: CGImage                 // the full-resolution frame, stretched
-    let width: Int, height: Int
+    let image: CGImage                 // the frame, stretched, at 1/level of its size
+    let width: Int, height: Int        // the frame's size in pixels, not the image's
+    var level = 1                      // 1, 2, 4, 8 or 16: the image is the average of level × level blocks
 }
 
 
@@ -1351,26 +1352,35 @@ final class CameraModel: ObservableObject {
                                histogram: stretch == .histeq ? stats?.histogram : nil)
         displayTable = table
         let map = colorMap
-        let filter = smoothFilter, size = smoothSize, cache = smoothCache
+        let filter = smoothFilter, size = smoothSize, cache = smoothCache, k = displayLevel
         let b = black, w = white, st = stretch, inv = invert, hist = stretch == .histeq ? stats?.histogram : nil
         imageQueue.async {
             let full: CGImage?
             switch cache.data(f, serial: serial, filter: filter, size: size) {
-            case .counts(let px): full = Render.image(px, width: f.width, height: f.height, table: table, map: map)
+            case .counts(let px): full = Render.image(px, width: f.width, height: f.height, table: table, map: map, reduce: k)
             case .real(let v):
                 full = Render.image(real: v, width: f.width, height: f.height, black: b, white: w,
-                                    table: Render.realLUT(black: b, white: w, stretch: st, invert: inv, histogram: hist), map: map)
+                                    table: Render.realLUT(black: b, white: w, stretch: st, invert: inv, histogram: hist), map: map, reduce: k)
             }
             Task { @MainActor in
-                if self.frameSerial == serial && !self.renderPending, let full { self.publish(full, f) }
+                if self.frameSerial == serial && !self.renderPending, let full { self.publish(full, f, level: k) }
                 self.renderDone()
             }
         }
     }
 
-    private func publish(_ image: CGImage, _ f: Frame) {
+    private func publish(_ image: CGImage, _ f: Frame, level: Int) {
         displayVersion += 1
-        display = DisplayImage(version: displayVersion, image: image, width: f.width, height: f.height)
+        display = DisplayImage(version: displayVersion, image: image, width: f.width, height: f.height, level: level)
+    }
+
+    /// The reduction the canvas wants: the image drawn at 1/k of the frame's size is enough at this zoom, and
+    /// rendering it is k² times cheaper. A change renders again, which is cheap except when it asks for full size.
+    private(set) var displayLevel = 1
+    func requestLevel(_ k: Int) {
+        guard k != displayLevel else { return }
+        displayLevel = k
+        rerender()
     }
 
     private func renderDone() {
