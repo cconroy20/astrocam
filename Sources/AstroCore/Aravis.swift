@@ -1041,7 +1041,7 @@ extension AravisCamera {
             if size > 0 {
                 try gcall("packet size") { arv_camera_gv_set_packet_size(c, Int32(size), $0) }
             } else {
-                try gcall("packet size") { arv_camera_gv_auto_packet_size(c, $0) }
+                _ = try gcall("packet size") { arv_camera_gv_auto_packet_size(c, $0) }
             }
             Network.packetSize = size
             packetSize = Int(gtry { arv_camera_gv_get_packet_size(c, $0) } ?? 0)
