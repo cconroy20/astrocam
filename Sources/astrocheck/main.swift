@@ -333,6 +333,19 @@ do {
             let ok = ended && Set(keys).count == keys.count && raw.count % 2880 == 0 && r.header["IMAGETYP"].flatMap(FrameKind.init(imageType:)) == kind
             print("\(kind.label): IMAGETYP \(r.header["IMAGETYP"] ?? "?")  FRAMENUM \(r.header["FRAMENUM"] ?? "?")  \(ok ? "header ok" : "HEADER BAD")  \(fileURL.path)")
         }
+        // The fast 5 × 5 median against the quickselect reference, bit for bit, on frames of odd sizes with ties.
+        var rng = SystemRandomNumberGenerator()
+        var medianOK = true
+        for (w, h) in [(5, 5), (7, 3), (37, 29), (64, 17), (203, 101)] {
+            let px = (0..<(w * h)).map { _ in UInt16.random(in: 0...300, using: &rng) &* 200 }
+            let fl = px.map { Float($0) * 0.37 + Float.random(in: 0...1, using: &rng) }
+            let a = Smooth.apply(px, width: w, height: h, filter: .median, size: 2)
+            let b = Smooth.medianReference(px, width: w, height: h, radius: 2)
+            let c = Smooth.apply(real: fl, width: w, height: h, filter: .median, size: 2)
+            let d = Smooth.medianReference(fl, width: w, height: h, radius: 2)
+            if a != b || c.map(\.bitPattern) != d.map(\.bitPattern) { medianOK = false }
+        }
+        print("median 5 x 5 matches the reference bit for bit: \(medianOK ? "ok" : "WRONG")")
         let t0 = Date()
         let s = ImageStats.compute(f)
         let t1 = Date()

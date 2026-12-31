@@ -53,7 +53,8 @@ public enum Smooth {
         case .box, .gaussian:
             return separable(px, w, h, kernel: kernel(filter, s))
         case .median:
-            return median(px, w, h, radius: Int(s.rounded()))
+            let r = Int(s.rounded())
+            return r == 2 ? median5(px, w, h, vector: SIMD16<UInt16>.self) : median(px, w, h, radius: r)
         }
     }
 
@@ -63,7 +64,9 @@ public enum Smooth {
         let s = min(max(size, filter.sizeRange.lowerBound), filter.sizeRange.upperBound)
         switch filter {
         case .off: return v
-        case .median: return median(v, w, h, radius: Int(s.rounded()))
+        case .median:
+            let r = Int(s.rounded())
+            return r == 2 ? median5(v, w, h, vector: SIMD8<Float>.self) : median(v, w, h, radius: r)
         case .box, .gaussian:
             var f = v
             convolve(&f, w, h, kernel: kernel(filter, s))
@@ -116,8 +119,13 @@ public enum Smooth {
         }
     }
 
+    /// The plain quickselect median, kept as the reference that the fast paths are checked against (astrocheck sim).
+    public static func medianReference<T: Comparable>(_ px: [T], width w: Int, height h: Int, radius r: Int) -> [T] {
+        median(px, w, h, radius: r)
+    }
+
     /// The median over a (2r + 1)-square window, rows split across the cores.
-    private static func median<T: Comparable>(_ px: [T], _ w: Int, _ h: Int, radius r: Int) -> [T] {
+    static func median<T: Comparable>(_ px: [T], _ w: Int, _ h: Int, radius r: Int) -> [T] {
         if r == 1 { return median3(px, w, h) }
         var out = [T](repeating: px[0], count: w * h)
         let side = 2 * r + 1, n = side * side, mid = n / 2
