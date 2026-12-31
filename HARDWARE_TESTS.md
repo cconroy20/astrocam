@@ -48,3 +48,20 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 - ZWO and Atik: the Cooling panel shows "Holding" with the target the camera applied after Cool. A setpoint typed outside the range (for the ZWO, its SDK range; for the Atik, -50 to +30 °C) is brought inside it.
 - A failed Connect (unplug the 12 V supply of an Atik, or hold the camera open in another program) shows the reason in orange under the Connect button and as a banner over the image.
 
+
+## Triggers, pixel depth and GPIO (2026-12-30 changes, simulator only so far)
+
+- ZWO with a trigger port: the Trigger row lists the sources and, for External, the edge, level and polarity the camera reports (compare with `ASIGetCameraSupportMode`). A camera with no trigger port shows no Trigger row.
+- ZWO, Button: Expose shows "Waiting for trigger" with Trigger Now. Pressing it starts the exposure, a frame arrives and its FITS file has TRIGGER = 'button'. Stop during the wait returns the camera to idle and the next exposure works.
+- ZWO, External, rising edge: drive the trigger input from a signal generator. A frame arrives on each edge, EXPTIME matches the exposure time, and Expose 5 takes five frames on five edges. Repeat for falling edge.
+- ZWO, External, level high and low: the exposure lasts as long as the level. The TRIGGER card and the COMMENT about the nominal EXPTIME are in the header. Note whether the SDK reports the frame ready at the end of the level.
+- ZWO: after a trigger run, Software and Loop work again (the camera is back in normal mode), and the live stream runs at the old frame rate.
+- ZWO trigger output: set pin A, high, 1000 µs delay, 5000 µs length. Check the pulse on an oscilloscope on pin A. A length of 0 switches the pin off. Quit, power-cycle the camera and start the app: the pin settings come back at connection.
+- Atik with an external trigger flag: External shows no edge, level or polarity rows. Expose waits (the panel says "Waiting for trigger") until a signal arrives at the trigger input. Note which camera state the SDK reports while armed, since the app treats idle and waiting as armed. Stop disarms the camera and the next software exposure runs at once.
+- ZWO RAW8: choose 8-bit, take a frame and a loop. Counts run from 0 to 255, the FITS file is BITPIX 16 with BITDEPTH 8 and PIXFMT RAW8, and the frame rate of a loop rises. Quit and start again: the choice is restored. A camera without RAW8 shows no Pixel depth row.
+- Atik 8-bit: choose 8-bit on a camera whose flags report 8-bit download. The frame is the right size with counts from 0 to 255 and BITDEPTH 8. Check that the image is not scrambled (the SDK buffer is assumed to hold one byte for each pixel).
+- ZWO unity gain: on a camera whose gain range reaches electrons per ADU = 1 (an ASI294 or ASI533, for example), the Gain/offset presets list Unity gain. Choosing it sets the gain and the offset the SDK reports, and the FITS EGAIN is close to 1. The ASI6200 should list no unity preset.
+- ZWO fan, fan speed, power LED and USB hub reset: each appears under Other controls only on a camera that lists it, and does what its name says. The values are restored after a power cycle. Reset on the USB hub drops the camera for a moment.
+- ZWO Other controls: every writable control in `ASIGetControlCaps` that has no setting above appears with the SDK's range. Setting a value outside the range is brought inside it.
+- Atik GPIO on a camera with the GPIO flag: the lines listed match the SDK's line count. Before wiring anything, set a line to Out, set its level and measure the pin, then set the line to In and measure again. This checks the assumption that a set bit in the direction mask is an output. The level of an input line follows a signal applied to the pin within 2 seconds.
+- Atik option table: IDs 12, 13, 15, 18, 20 and 88 appear only on cameras that have them. Setting 12, 13, 18 or 20 takes effect and reads back.
