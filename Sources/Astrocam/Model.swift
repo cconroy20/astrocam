@@ -115,6 +115,8 @@ final class CameraModel: ObservableObject {
     /// The camera's I/O lines as last read; nil when it has none.
     @Published private(set) var gpio: GpioState?
     @Published var triggerOutput = TriggerOutput()
+    /// The exposure output line of a GenICam camera, kept for each camera.
+    @Published var strobe = StrobeSetup()
     // Chameleon (Aravis) cameras
     @Published private(set) var chamCaps: ChameleonCaps?
     /// The settings the camera holds, as read back. Edits go through `setChameleon`.
@@ -510,6 +512,7 @@ final class CameraModel: ObservableObject {
                     want.reverseX = d.object(forKey: "ch.mirrorX") as? Bool ?? false
                     want.reverseY = d.object(forKey: "ch.mirrorY") as? Bool ?? false
                     want.binSum = d.object(forKey: "ch.binSum") as? Bool ?? false
+                    if let v = d.object(forKey: "ch.gamma") as? Double, k.hasGamma { want.gamma = v }
                     applied = try? cam.apply(want)
                 }
                 if caps.zwo != nil, let d = self.defaults.object(forKey: "zwo.gain") as? Int, let o = self.defaults.object(forKey: "zwo.offset") as? Int {
@@ -534,6 +537,23 @@ final class CameraModel: ObservableObject {
                         if let v = prefs.object(forKey: "zwo.ctl.\(c.type)") as? Int { try? cam.set(.zwoControl(c.type, v)) }
                     }
                 }
+                // A GenICam camera's listed features and its output line come back as they were left.
+                var strobeSaved = StrobeSetup()
+                if let k = caps.strobe {
+                    strobeSaved = Self.loadStrobe(prefs).clamped(k)
+                    if strobeSaved.enabled { try? cam.setStrobe(strobeSaved) }
+                }
+                if caps.chameleon != nil {
+                    for f in adv.features where f.remember {
+                        switch (f.kind, prefs.object(forKey: "feat.\(f.id)")) {
+                        case (.toggle, let v as Bool): try? cam.set(.feature(f.id, .flag(v)))
+                        case (.integer, let v as Double), (.real, let v as Double): try? cam.set(.feature(f.id, .number(v)))
+                        case (.choice(let e), let v as String) where e.contains(v): try? cam.set(.feature(f.id, .text(v)))
+                        default: break
+                        }
+                    }
+                }
+                let advNow = caps.zwo != nil || caps.chameleon != nil ? cam.advanced() : adv
                 var out = TriggerOutput()
                 if caps.trigger?.output == true {
                     out = Self.loadTriggerOutput(prefs)
@@ -553,7 +573,8 @@ final class CameraModel: ObservableObject {
                     if s == .fast { self.setSpeed(.powerSave) }   // Fast would leave exposures waiting forever
                     self.cooling = c
                     self.caps = caps
-                    self.advanced = caps.zwo != nil ? cam.advanced() : adv
+                    self.advanced = advNow
+                    self.strobe = strobeSaved
                     self.chamCaps = caps.chameleon
                     self.bitDepth = depth
                     self.triggerOutput = out
@@ -806,7 +827,7 @@ final class CameraModel: ObservableObject {
         let d = defaults
         d.set(cham.gain, forKey: "ch.gain"); d.set(cham.pixelFormat, forKey: "ch.format"); d.set(cham.blackLevel, forKey: "ch.black")
         d.set(cham.frameRate, forKey: "ch.rate"); d.set(cham.reverseX, forKey: "ch.mirrorX"); d.set(cham.reverseY, forKey: "ch.mirrorY")
-        d.set(cham.binSum, forKey: "ch.binSum")
+        d.set(cham.binSum, forKey: "ch.binSum"); d.set(cham.gamma, forKey: "ch.gamma")
         guard !chamApplyPending else { return }
         chamApplyPending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -864,6 +885,13 @@ final class CameraModel: ObservableObject {
         case .zwoFlip(let v): defaults.set(v, forKey: "zwo.flip")
         case .zwoAntiDew(let v): defaults.set(v, forKey: "zwo.antiDew")
         case .zwoControl(let t, let v): defaults.set(v, forKey: "zwo.ctl.\(t)")
+        case .feature(let n, let v):
+            guard advanced?.features.first(where: { $0.id == n })?.remember ?? true else { break }
+            switch v {
+            case .flag(let b): defaults.set(b, forKey: "feat.\(n)")
+            case .number(let x): defaults.set(x, forKey: "feat.\(n)")
+            case .text(let t): defaults.set(t, forKey: "feat.\(n)")
+            }
         default: break
         }
     }
@@ -874,12 +902,45 @@ final class CameraModel: ObservableObject {
         defaults.set(trigger.source.rawValue, forKey: "trigger.source")
         defaults.set(trigger.type.rawValue, forKey: "trigger.type")
         defaults.set(trigger.polarity.rawValue, forKey: "trigger.polarity")
+        defaults.set(trigger.line, forKey: "trigger.line")
+        defaults.set(trigger.delay, forKey: "trigger.delay")
     }
 
     nonisolated static func loadTrigger(_ d: Prefs) -> TriggerSetup {
         TriggerSetup(source: d.string(forKey: "trigger.source").flatMap(TriggerSource.init) ?? .software,
                      type: d.string(forKey: "trigger.type").flatMap(TriggerType.init) ?? .edge,
-                     polarity: d.string(forKey: "trigger.polarity").flatMap(TriggerPolarity.init) ?? .high)
+                     polarity: d.string(forKey: "trigger.polarity").flatMap(TriggerPolarity.init) ?? .high,
+                     line: d.string(forKey: "trigger.line") ?? "", delay: d.object(forKey: "trigger.delay") as? Double ?? 0)
+    }
+
+    nonisolated static func loadStrobe(_ d: Prefs) -> StrobeSetup {
+        StrobeSetup(enabled: d.object(forKey: "strobe.on") as? Bool ?? false, line: d.string(forKey: "strobe.line") ?? "",
+                    source: d.string(forKey: "strobe.source") ?? "ExposureActive", invert: d.object(forKey: "strobe.invert") as? Bool ?? false,
+                    delay: d.object(forKey: "strobe.delay") as? Double ?? 0, duration: d.object(forKey: "strobe.duration") as? Double ?? 0)
+    }
+
+    /// Changes the output line; the camera is set at once and the setting is kept for this camera.
+    func setStrobe(_ edit: (inout StrobeSetup) -> Void) {
+        edit(&strobe)
+        guard let k = caps?.strobe else { return }
+        strobe = strobe.clamped(k)
+        let s = strobe
+        defaults.set(s.enabled, forKey: "strobe.on"); defaults.set(s.line, forKey: "strobe.line"); defaults.set(s.source, forKey: "strobe.source")
+        defaults.set(s.invert, forKey: "strobe.invert"); defaults.set(s.delay, forKey: "strobe.delay"); defaults.set(s.duration, forKey: "strobe.duration")
+        onCamera("Output line", { try $0.setStrobe(s) }) {
+            self.note(s.enabled ? "Output line \(s.line) shows \(s.source)." : "Output line \(s.line) off.")
+        }
+    }
+
+    /// Changes one of the listed GenICam features; the camera's value comes back and is kept for this camera.
+    func setFeature(_ f: CameraFeature, _ v: FeatureValue) {
+        let shown: String
+        switch v {
+        case .flag(let on): shown = on ? "on" : "off"
+        case .number(let x): shown = f.unit.isEmpty ? String(format: "%g", x / f.scale) : String(format: "%g %@", x / f.scale, f.unit)
+        case .text(let t): shown = t
+        }
+        setAdvanced(.feature(f.id, v), "\(f.label) \(shown)")
     }
 
     nonisolated static func loadTriggerOutput(_ d: Prefs) -> TriggerOutput {
@@ -937,7 +998,10 @@ final class CameraModel: ObservableObject {
     // MARK: - Exposure sequence
 
     /// Loop streams from cameras that do (Chameleon, ZWO); the Atik cameras repeat single exposures.
-    private var cameraStreams: Bool { props?.driver == .aravis || props?.driver == .zwo }
+    /// Whether the camera lists any feature of this group (the panel shows a group heading only then).
+    func hasFeatures(_ group: String) -> Bool { advanced?.features.contains { $0.group == group } ?? false }
+
+    var cameraStreams: Bool { props?.driver == .aravis || props?.driver == .zwo }
 
     var canExpose: Bool { connected && !running && !busy }
 

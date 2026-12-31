@@ -2,7 +2,7 @@ import SwiftUI
 import AstroCore
 
 /// A Moravian camera's controls, in the place of the Atik's option table: gain with its dB and times-signal value,
-/// read mode, filter wheel, fan, window heating, cooling ramp and temperatures, preflash, hardware trigger and GPS.
+/// read mode, filter wheel, fan, window heating, cooling ramp and temperatures, preflash and GPS. The hardware trigger is in the Exposure panel.
 /// Each control shows only where the camera reports the feature.
 struct MoravianOptionsPanel: View {
     @ObservedObject var model: CameraModel
@@ -27,11 +27,6 @@ struct MoravianOptionsPanel: View {
                     level("Window heat", m.windowHeating, caps.maxWindowHeating, "Heat the chip window to keep dew off (0 is off)") { model.setAdvanced(.moravian(.windowHeating($0)), "Window heating \($0)") }
                 }
                 if caps.hasCooler { cooler(m) }
-                if caps.hasTrigger {
-                    Toggle("Wait for hardware trigger", isOn: Binding(get: { m.triggered }, set: { model.setAdvanced(.moravian(.trigger($0)), "Trigger \($0 ? "on" : "off")") }))
-                        .font(.system(size: 13.5)).disabled(model.running)
-                        .help("Each exposure starts when the camera sees a signal on its trigger port. Stop ends the wait.")
-                }
                 if caps.hasPreflash { preflash(m) }
                 if let g = m.gps {
                     Readout("GPS", g.fix ? String(format: "%.4f, %.4f, %d satellites", g.latitude, g.longitude, g.satellites) : "no fix, \(g.satellites) satellites")

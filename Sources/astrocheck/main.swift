@@ -12,6 +12,7 @@ import AstroCore
 //   astrocheck cool T [SECONDS]  cool to T C for SECONDS (default 30), print temperature and power every 5 s, then switch the cooler off
 //   astrocheck net              list the cameras a network broadcast finds (GigE Vision), with the time it took
 //   astrocheck trigger S N      N software-triggered single exposures of S seconds, with the time of each
+//   astrocheck armed            the trigger caps, then a button trigger, an external trigger that never comes (canceled), and Software again
 //   astrocheck cancel           start a long exposure and a live stream, cancel each, and time how fast it returns
 //   astrocheck sim [FILE]       run the simulated camera, check the FITS round trip and star measurement
 // Set ASTRO_CAMERA=N to choose camera N from the list for every command. Set ASTRO_NETWORK=1 to add GigE Vision
@@ -87,6 +88,44 @@ do {
             describe(f)
             print(String(format: "  exposure reported %.4f s, wall %.3f s, bayer %@", f.exposure, Date().timeIntervalSince(t0), f.bayerPattern ?? "none"))
         }
+        for w in cam.takeWarnings() { print("warning: \(w)") }
+    case "armed":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let k = cam.capabilities()
+        guard let t = k.trigger else { print("no trigger caps"); break }
+        print("trigger: sources \(t.sources.map(\.label)), lines \(t.lines), modes \(t.modes.map { "\($0.type.rawValue)/\($0.polarity.rawValue)" }), delay \(String(describing: t.delayRange))")
+        if let o = k.strobe { print("output: lines \(o.lines), sources \(o.sources), inverter \(o.hasInverter)") }
+        let feats = cam.advanced().features
+        print("features: \(feats.map { "\($0.id)=\($0.value)" })")
+        // Button: armed, waits, then the soft trigger starts the exposure.
+        try cam.setTrigger(TriggerSetup(source: .manual))
+        try cam.begin(exposure: 0.05, kind: .light, bin: 1, subframe: nil)
+        var p = cam.poll()
+        print("button: waiting \(p.awaitingTrigger), phase \(p.phase)")
+        Thread.sleep(forTimeInterval: 0.6)
+        p = cam.poll()
+        print("button, 0.6 s later: waiting \(p.awaitingTrigger), ready \(p.ready)")
+        try cam.sendSoftTrigger()
+        let t0 = Date()
+        while !cam.poll().ready { Thread.sleep(forTimeInterval: 0.005); if Date().timeIntervalSince(t0) > 10 { print("button: no frame"); break } }
+        if let f = try? cam.finish() { print(String(format: "button frame %dx%d, trigger %@, %.3f s after the button", f.width, f.height, f.trigger ?? "-", Date().timeIntervalSince(t0))) }
+        // External: arms and waits; no signal comes, so it stays waiting until canceled.
+        if t.external {
+            var ext = TriggerSetup(source: .external, type: .edge, polarity: .high, line: t.lines.first ?? "", delay: t.delayRange == nil ? 0 : 100)
+            ext = t.clamped(ext)
+            try cam.setTrigger(ext)
+            try cam.begin(exposure: 0.05, kind: .light, bin: 1, subframe: nil)
+            Thread.sleep(forTimeInterval: 1.5)
+            p = cam.poll()
+            print("external (\(ext.summary)): after 1.5 s waiting \(p.awaitingTrigger), ready \(p.ready)")
+            let t1 = Date(); cam.cancel(); cam.abort()
+            print(String(format: "external canceled in %.3f s", Date().timeIntervalSince(t1)))
+        }
+        try cam.setTrigger(TriggerSetup())
+        let f = try run(cam, seconds: 0.05)
+        describe(f)
+        print("software exposure after the others works, trigger \(f.trigger ?? "-")")
         for w in cam.takeWarnings() { print("warning: \(w)") }
     case "cancel":
         let (_, cam) = try pick()

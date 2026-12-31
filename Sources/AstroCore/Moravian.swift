@@ -91,7 +91,6 @@ public enum MoravianSetting: Sendable {
     case filter(Int)
     case rescanFilters
     case preflash(time: Double, clears: Int)
-    case trigger(Bool)
     case ramp(Double)
 }
 
@@ -350,7 +349,15 @@ public final class MoravianCamera: CameraBackend {
         c.color = mcaps.color
         c.hasCooling = mcaps.hasCooler; c.hasPresets = false; c.hasReadoutSpeed = false; c.hasAdvanced = false
         c.moravian = mcaps
+        // One hardware trigger on the camera's trigger port: no edge or level to choose, and no software trigger.
+        if mcaps.hasTrigger { var t = TriggerCaps(); t.external = true; c.trigger = t }
         return c
+    }
+
+    public func setTrigger(_ t: TriggerSetup) throws {
+        guard t.source != .manual else { throw CameraError("this camera has no software trigger") }
+        guard t.source == .software || mcaps.hasTrigger else { throw CameraError("this camera has no trigger port") }
+        state.triggered = t.source == .external
     }
 
     public func advanced() -> AdvancedState {
@@ -403,9 +410,6 @@ public final class MoravianCamera: CameraBackend {
         case .preflash(let t, let n):
             guard mcaps.hasPreflash else { throw CameraError("this camera has no preflash") }
             state.preflashTime = max(0, t); state.preflashClears = min(max(n, 2), 5)
-        case .trigger(let on):
-            guard mcaps.hasTrigger else { throw CameraError("this camera has no trigger port") }
-            state.triggered = on
         case .ramp(let r):
             guard mcaps.hasCooler else { throw CameraError("this camera has no cooler") }
             let v = min(max(r, 0.1), 30)
@@ -454,7 +458,7 @@ public final class MoravianCamera: CameraBackend {
         var ready = false
         guard gxccd_image_ready(c, &ready) == 0 else { return ExposureProgress(phase: .error) }
         if ready { return ExposureProgress(ready: true, phase: .downloading, download: 100) }
-        return ExposureProgress(phase: expTrigger ? .waiting : .downloading, remaining: left)
+        return ExposureProgress(phase: expTrigger ? .waiting : .downloading, remaining: left, awaitingTrigger: expTrigger)
     }
 
     public func abort() {
@@ -505,6 +509,7 @@ public final class MoravianCamera: CameraBackend {
             }
         }
         f.moravian = info
+        if expTrigger { f.trigger = "external" }
         return f
     }
 

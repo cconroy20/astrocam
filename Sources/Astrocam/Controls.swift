@@ -5,17 +5,19 @@ import AstroCore
 /// The left column: camera, cooling, exposure, sensor and saving.
 struct ControlColumn: View {
     @ObservedObject var model: CameraModel
+    /// Snapshot hook: ASTRO_LOWER=1 leaves out the panels above the options, so a short window shows the rest.
+    private static let lower = ProcessInfo.processInfo.environment["ASTRO_LOWER"] != nil
 
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
                 if model.connected && ProcessInfo.processInfo.environment["ASTRO_OPTIONS"] != nil { OptionsPanel(model: model) }   // snapshot hook
-                CameraPanel(model: model)
+                if !Self.lower { CameraPanel(model: model) }
                 // Each panel shows only for a camera that has what it controls. The Chameleon's temperature, gain
                 // and options take the places of the Atik's cooling, gain/offset and options.
-                if model.connected, model.caps?.hasCooling ?? true { CoolingPanel(model: model) }
-                if model.connected, model.chamCaps?.hasTemperature == true { TemperaturePanel(model: model) }
-                if model.connected && model.isSimulated { SimulatorPanel(model: model) }
+                if !Self.lower, model.connected, model.caps?.hasCooling ?? true { CoolingPanel(model: model) }
+                if !Self.lower, model.connected, model.chamCaps?.hasTemperature == true { TemperaturePanel(model: model) }
+                if !Self.lower, model.connected && model.isSimulated { SimulatorPanel(model: model) }
                 if model.connected {
                     if model.caps?.hasPresets ?? true { SensorPanel(model: model) }
                     if let k = model.chamCaps { ChameleonGainPanel(model: model, caps: k) }
@@ -632,11 +634,13 @@ struct ChameleonOptionsPanel: View {
         if caps.hasBinningMode { parts.append(model.cham.binSum ? "sum bin" : "avg bin") }
         if model.cham.frameRate > 0 { parts.append(String(format: "limit %g Hz", model.cham.frameRate)) }
         if model.cham.reverseX || model.cham.reverseY { parts.append("mirror " + (model.cham.reverseX ? "X" : "") + (model.cham.reverseY ? "Y" : "")) }
+        if let g = model.cham.gamma, abs(g - 1) > 1e-6 { parts.append(String(format: "gamma %g", g)) }
         let p = parts.compactMap { $0 }
         return p.isEmpty ? nil : p.joined(separator: " · ")
     }
     var body: some View {
-        Panel("All camera options", collapsed: true, summary: summary, onExpand: { if caps.isGigE { model.refreshAdvanced() } }) {
+        Panel("All camera options", collapsed: true, summary: summary, onExpand: { model.refreshAdvanced() }) {
+            SubHeading("Format and readout")
             Picker("Pixel format", selection: Binding(get: { model.cham.pixelFormat }, set: { v in model.setChameleon { $0.pixelFormat = v } })) {
                 ForEach(caps.pixelFormats, id: \.self) { Text(Self.label($0)).tag($0) }
             }
@@ -671,19 +675,39 @@ struct ChameleonOptionsPanel: View {
                 .font(.system(size: 13.5)).disabled(model.running)
                 .help("Keep every n-th pixel in x and y. The frame header counts it with the binning.")
             }
-            if caps.hasLUT {
-                Toggle("Look-up table", isOn: Binding(get: { model.cham.lutEnabled }, set: { v in model.setChameleon { $0.lutEnabled = v } }))
-                    .font(.system(size: 13.5))
-                    .help("The camera's own look-up table remaps the counts. Off keeps them linear.")
-            }
-            if !caps.userSets.isEmpty {
-                Menu("Load stored settings") {
-                    ForEach(caps.userSets, id: \.self) { n in Button(n) { model.setChameleon { $0.loadUserSet = n } } }
+            FeatureRows(model: model, group: "Sensor")
+
+            if caps.hasLUT || caps.hasGamma || model.hasFeatures("Image processing") {
+                SubHeading("Image processing")
+                if caps.hasLUT {
+                    Toggle("Look-up table", isOn: Binding(get: { model.cham.lutEnabled }, set: { v in model.setChameleon { $0.lutEnabled = v } }))
+                        .font(.system(size: 13.5))
+                        .help("The camera's own look-up table remaps the counts. Off keeps them linear.")
                 }
-                .font(.system(size: 13.5)).disabled(model.running)
-                .help("Load one of the camera's stored settings. Gain, pixel format, binning and the region come back as the camera holds them.")
+                if let lo = caps.gammaMin, let hi = caps.gammaMax {
+                    HStack(spacing: 6) {
+                        Text("Gamma").foregroundStyle(.secondary)
+                        NumberField(title: "gamma", value: Binding(get: { model.cham.gamma ?? 1 }, set: { v in model.setChameleon { $0.gamma = min(max(v, lo), hi) } }),
+                                    width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never), live: false)
+                        Text(String(format: "%g–%g  (1 = linear)", lo, hi)).foregroundStyle(.tertiary)
+                    }.font(.system(size: 13.5))
+                    .help("The camera's gamma curve. 1 keeps the response linear, which measurements need. Press Return to set it.")
+                }
+                FeatureRows(model: model, group: "Image processing")
             }
-            if caps.isGigE, let g = model.advanced?.gige { GigEOptions(model: model, state: g) }
+
+            if caps.isGigE || model.hasFeatures("Link") {
+                SubHeading("Link")
+                FeatureRows(model: model, group: "Link")
+                if caps.isGigE, let g = model.advanced?.gige { GigEOptions(model: model, state: g) }
+            }
+
+            if !caps.userSets.isEmpty { StoredSettingsRows(model: model, caps: caps) }
+            if let k = model.caps?.strobe { OutputLineRows(model: model, caps: k) }
+            if model.hasFeatures("Diagnostics") {
+                SubHeading("Diagnostics")
+                FeatureRows(model: model, group: "Diagnostics")
+            }
         }
     }
 
@@ -763,11 +787,18 @@ struct TriggerRows: View {
                     Segmented(selection: $model.trigger.source, options: c.sources.map { ($0, $0.label) }).disabled(model.running)
                 }
                 .help(model.help("What starts an exposure. Software starts it at once. Button arms the camera and waits for Trigger Now. External arms it and waits for a signal at the camera's trigger input. Stop cancels the wait.", changing: "the trigger"))
+                if model.trigger.source == .external, c.lines.count > 1 {
+                    HStack(spacing: 6) {
+                        Text("Input").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                        Segmented(selection: $model.trigger.line, options: c.lines.map { ($0, $0.replacingOccurrences(of: "Line", with: "")) }).disabled(model.running)
+                    }
+                    .help(model.help("The camera's input line that carries the trigger signal (Line0 to Line3 as the camera names them).", changing: "the trigger"))
+                }
                 if model.trigger.source == .external, !c.modes.isEmpty {
                     if c.types.count > 1 {
                         HStack(spacing: 6) {
                             Text("Start on").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                            Segmented(selection: Binding(get: { model.trigger.type }, set: { model.trigger = c.clamped(TriggerSetup(source: .external, type: $0, polarity: model.trigger.polarity)) }),
+                            Segmented(selection: Binding(get: { model.trigger.type }, set: { v in var t = model.trigger; t.type = v; model.trigger = c.clamped(t) }),
                                       options: c.types.map { ($0, $0.label) }).disabled(model.running)
                         }
                         .help(model.help("An edge starts the exposure, which then runs for the exposure time. A level starts it when the signal goes active and ends it when the signal goes inactive.", changing: "the trigger"))
@@ -781,11 +812,23 @@ struct TriggerRows: View {
                         .help(model.help("The direction of the signal that counts: a rising or falling edge, or a high or low level.", changing: "the trigger"))
                     }
                 }
+                if model.trigger.source == .external, let r = c.delayRange {
+                    HStack(spacing: 6) {
+                        Text("Delay").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                        NumberField(title: "µs", value: $model.trigger.delay, width: 78, format: .number.precision(.fractionLength(0...3)).grouping(.never), minimum: r.lowerBound, live: false)
+                        Text("µs").font(.system(size: 13.5)).foregroundStyle(.secondary)
+                    }
+                    .help(model.help("The wait from the trigger signal to the start of the exposure, up to \(Int(r.upperBound)) µs. Press Return to set it.", changing: "the trigger"))
+                }
                 if model.trigger.source != .software {
                     Text(model.trigger.type == .level && model.trigger.source == .external
                          ? "Each frame waits for the signal, which sets the exposure length."
                          : "Each frame waits for the trigger, then exposes for the time set.")
                         .font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if model.cameraStreams {
+                        Text("Loop repeats triggered exposures. The free-running live stream is off while a trigger is set, since it cannot wait for one.")
+                            .font(.system(size: 12.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
@@ -910,5 +953,126 @@ struct GigEOptions: View {
                 .font(.system(size: 12)).foregroundStyle(.tertiary)
         }
         .font(.system(size: 13.5))
+    }
+}
+
+
+/// A small heading that groups the rows of a long options panel.
+struct SubHeading: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary).padding(.top, 6)
+    }
+}
+
+/// The listed GenICam features of one group, each only on a camera that reports it.
+struct FeatureRows: View {
+    @ObservedObject var model: CameraModel
+    let group: String
+    var body: some View {
+        ForEach(model.advanced?.features.filter { $0.group == group } ?? []) { f in
+            switch f.kind {
+            case .toggle:
+                Toggle(f.label, isOn: Binding(get: { f.value == .flag(true) }, set: { model.setFeature(f, .flag($0)) }))
+                    .font(.system(size: 13.5)).disabled(model.running).help(f.help)
+            case .integer(let lo, let hi), .real(let lo, let hi):
+                HStack(spacing: 6) {
+                    Text(f.label).foregroundStyle(.secondary)
+                    NumberField(title: f.label, value: Binding(get: { if case .number(let x) = f.value { x / f.scale } else { 0 } },
+                                                                set: { model.setFeature(f, .number(min(max($0 * f.scale, lo), hi))) }),
+                                width: 60, format: .number.precision(.fractionLength(0...(f.scale > 1 ? 1 : 3))).grouping(.never), live: false)
+                    Text(f.unit.isEmpty ? String(format: "%g–%g", lo / f.scale, hi / f.scale) : String(format: "%@  (%g–%g)", f.unit, lo / f.scale, hi / f.scale)).foregroundStyle(.tertiary)
+                }
+                .font(.system(size: 13.5)).disabled(model.running).help(f.help + " Press Return to set it.")
+            case .choice(let entries):
+                Picker(f.label, selection: Binding(get: { if case .text(let t) = f.value { t } else { "" } }, set: { model.setFeature(f, .text($0)) })) {
+                    ForEach(entries, id: \.self) { Text($0).tag($0) }
+                }
+                .font(.system(size: 13.5)).disabled(model.running).help(f.help)
+            }
+        }
+    }
+}
+
+/// The camera's stored settings: load one, save the current settings into one, and pick the one used at power-up.
+struct StoredSettingsRows: View {
+    @ObservedObject var model: CameraModel
+    let caps: ChameleonCaps
+    @State private var chosen = ""
+    @State private var confirmSave = false
+    private var name: String { caps.userSets.contains(chosen) ? chosen : (caps.userSets.first ?? "") }
+    private var canSave: Bool { name.lowercased() != "default" }
+    var body: some View {
+        SubHeading("Stored settings")
+        HStack(spacing: 6) {
+            Picker("Set", selection: Binding(get: { name }, set: { chosen = $0 })) {
+                ForEach(caps.userSets, id: \.self) { Text($0).tag($0) }
+            }
+            .font(.system(size: 13.5)).labelsHidden()
+            Button("Load") { model.setChameleon { $0.loadUserSet = name } }.buttonStyle(ChipStyle()).disabled(model.running)
+                .help("Load this set. Gain, pixel format, binning and the region come back as the camera holds them.")
+            Button("Save") { confirmSave = true }.buttonStyle(ChipStyle()).disabled(model.running || !canSave)
+                .help(canSave ? "Write the camera's current settings into this set, replacing what it holds" : "The Default set is the camera's factory setting and cannot be saved")
+        }
+        .alert("Save the settings to \(name)?", isPresented: $confirmSave) {
+            Button("Save") { model.setAdvanced(.userSetSave(name), "Settings saved to \(name)") }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The camera's current settings replace what \(name) holds, and stay in the camera when it is switched off.")
+        }
+        if let d = model.advanced?.userSetDefault {
+            Picker("Start with", selection: Binding(get: { d }, set: { model.setAdvanced(.userSetDefault($0), "The camera starts with \($0)") })) {
+                ForEach(caps.userSets, id: \.self) { Text($0).tag($0) }
+            }
+            .font(.system(size: 13.5)).disabled(model.running)
+            .help("The stored set the camera loads when it is switched on")
+        }
+    }
+}
+
+/// An output line that shows the exposure (for a flash or a log), on a camera that has one.
+struct OutputLineRows: View {
+    @ObservedObject var model: CameraModel
+    let caps: StrobeCaps
+    var body: some View {
+        SubHeading("Output line")
+        Toggle("Show the exposure on an output line", isOn: Binding(get: { model.strobe.enabled }, set: { v in model.setStrobe { $0.enabled = v } }))
+            .font(.system(size: 13.5))
+            .help("The camera raises a line while the sensor exposes, to fire a flash or to log each exposure.")
+        if model.strobe.enabled {
+            if caps.lines.count > 1 {
+                HStack(spacing: 6) {
+                    Text("Line").font(.system(size: 13.5)).foregroundStyle(.secondary)
+                    Segmented(selection: Binding(get: { model.strobe.line }, set: { v in model.setStrobe { $0.line = v } }), options: caps.lines.map { ($0, $0.replacingOccurrences(of: "Line", with: "")) })
+                }.help("The output line, as the camera names it")
+            }
+            if caps.sources.count > 1 {
+                Picker("Shows", selection: Binding(get: { model.strobe.source }, set: { v in model.setStrobe { $0.source = v } })) {
+                    ForEach(caps.sources, id: \.self) { Text($0).tag($0) }
+                }
+                .font(.system(size: 13.5)).help("What the line follows. ExposureActive is high while the sensor exposes.")
+            }
+            if caps.hasInverter {
+                Toggle("Invert", isOn: Binding(get: { model.strobe.invert }, set: { v in model.setStrobe { $0.invert = v } }))
+                    .font(.system(size: 13.5)).help("Swap the active level of the line")
+            }
+            if caps.delayRange != nil {
+                HStack(spacing: 6) {
+                    Text("Delay").foregroundStyle(.secondary)
+                    NumberField(title: "µs", value: Binding(get: { model.strobe.delay }, set: { v in model.setStrobe { $0.delay = v } }), width: 70,
+                                format: .number.precision(.fractionLength(0...1)).grouping(.never), minimum: 0, live: false)
+                    Text("µs").foregroundStyle(.tertiary)
+                }.font(.system(size: 13.5)).help("The wait from the start of the exposure to the edge on the line. Press Return to set it.")
+            }
+            if caps.durationRange != nil {
+                HStack(spacing: 6) {
+                    Text("Duration").foregroundStyle(.secondary)
+                    NumberField(title: "µs", value: Binding(get: { model.strobe.duration }, set: { v in model.setStrobe { $0.duration = v } }), width: 70,
+                                format: .number.precision(.fractionLength(0...1)).grouping(.never), minimum: 0, live: false)
+                    Text("µs  (0 = exposure)").foregroundStyle(.tertiary)
+                }.font(.system(size: 13.5)).help("How long the line stays active, when the camera allows a set length. Press Return to set it.")
+            }
+        }
     }
 }

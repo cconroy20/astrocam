@@ -120,6 +120,8 @@ struct Panel<Content: View>: View {
     let onExpand: (() -> Void)?
     @ViewBuilder var content: Content
     @AppStorage private var open: Bool
+    /// Snapshot hook: ASTRO_EXPAND=1 draws every section open without changing the saved state.
+    private static var expandAll: Bool { ProcessInfo.processInfo.environment["ASTRO_EXPAND"] != nil }
 
     init(_ title: String, collapsed: Bool = false, tag: String? = nil, summary: String? = nil, onExpand: (() -> Void)? = nil,
          @ViewBuilder content: () -> Content) {
@@ -165,7 +167,7 @@ struct Panel<Content: View>: View {
             }
             .buttonStyle(.plain)
             .help(open ? "Collapse" : "Expand")
-            if open {
+            if open || Self.expandAll {
                 VStack(alignment: .leading, spacing: 8) { content }
                     .padding(.horizontal, 14)
                     .padding(.top, 10)

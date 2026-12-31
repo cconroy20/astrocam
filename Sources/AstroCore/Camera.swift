@@ -178,15 +178,21 @@ public struct TriggerSetup: Equatable, Sendable {
     public var source = TriggerSource.software
     public var type = TriggerType.edge
     public var polarity = TriggerPolarity.high
-    public init(source: TriggerSource = .software, type: TriggerType = .edge, polarity: TriggerPolarity = .high) {
-        self.source = source; self.type = type; self.polarity = polarity
+    /// The input line of an external trigger on a camera with several ("Line0"); empty on a camera with one.
+    public var line = ""
+    /// Microseconds from the trigger to the start of the exposure; 0 for none.
+    public var delay = 0.0
+    public init(source: TriggerSource = .software, type: TriggerType = .edge, polarity: TriggerPolarity = .high, line: String = "", delay: Double = 0) {
+        self.source = source; self.type = type; self.polarity = polarity; self.line = line; self.delay = delay
     }
-    /// A short description for the log and the FITS header: "external, rising edge".
+    /// A short description for the log and the FITS header: "external, Line0, rising edge".
     public var summary: String {
         switch source {
-        case .software: "software"
-        case .manual: "button"
-        case .external: "external, \(polarity.label(type).lowercased()) \(type.rawValue)"
+        case .software: return "software"
+        case .manual: return "button"
+        case .external:
+            return "external, " + (line.isEmpty ? "" : line + ", ") + "\(polarity.label(type).lowercased()) \(type.rawValue)"
+                + (delay > 0 ? String(format: ", delay %g µs", delay) : "")
         }
     }
 }
@@ -200,6 +206,10 @@ public struct TriggerCaps: Sendable {
     public var modes: [(type: TriggerType, polarity: TriggerPolarity)] = []
     /// The camera has trigger output pins (A and B) that can be set.
     public var output = false
+    /// The input lines an external trigger can come from (a GenICam camera's Line0 to Line3); empty for one fixed input.
+    public var lines: [String] = []
+    /// The range of the delay between the trigger and the exposure, in microseconds; nil when the camera has none.
+    public var delayRange: ClosedRange<Double>?
     public init() {}
     public var types: [TriggerType] { TriggerType.allCases.filter { t in modes.contains { $0.type == t } } }
     public func polarities(for t: TriggerType) -> [TriggerPolarity] { TriggerPolarity.allCases.filter { p in modes.contains { $0.type == t && $0.polarity == p } } }
@@ -208,6 +218,9 @@ public struct TriggerCaps: Sendable {
     public func clamped(_ t: TriggerSetup) -> TriggerSetup {
         var r = t
         if !sources.contains(r.source) { r.source = .software }
+        if !lines.isEmpty, !lines.contains(r.line) { r.line = lines[0] }
+        if lines.isEmpty { r.line = "" }
+        if let d = delayRange { r.delay = min(max(r.delay, d.lowerBound), d.upperBound) } else { r.delay = 0 }
         if r.source == .external, !modes.isEmpty {
             if !types.contains(r.type) { r.type = types[0] }
             if !polarities(for: r.type).contains(r.polarity) { r.polarity = polarities(for: r.type)[0] }
@@ -238,6 +251,72 @@ public struct GpioState: Equatable, Sendable {
     public var direction = 0
     public var values = 0
     public init(lines: Int = 0, direction: Int = 0, values: Int = 0) { self.lines = lines; self.direction = direction; self.values = values }
+}
+
+/// A GenICam camera's output line: it can show that the sensor is exposing (to fire a flash or log the exposure) or
+/// follow another source. Times are in microseconds.
+public struct StrobeCaps: Sendable {
+    /// The lines that can be outputs ("Line1", "Line2").
+    public var lines: [String] = []
+    /// What a line can show ("ExposureActive", "Timer1Active", "UserOutput0"), as the camera names them.
+    public var sources: [String] = []
+    public var hasInverter = false
+    public var delayRange: ClosedRange<Double>?, durationRange: ClosedRange<Double>?
+    public init() {}
+}
+
+public struct StrobeSetup: Equatable, Sendable {
+    public var enabled = false
+    public var line = ""
+    public var source = "ExposureActive"
+    public var invert = false
+    public var delay = 0.0, duration = 0.0
+    public init(enabled: Bool = false, line: String = "", source: String = "ExposureActive", invert: Bool = false, delay: Double = 0, duration: Double = 0) {
+        self.enabled = enabled; self.line = line; self.source = source; self.invert = invert; self.delay = delay; self.duration = duration
+    }
+    public func clamped(_ c: StrobeCaps) -> StrobeSetup {
+        var r = self
+        if !c.lines.contains(r.line) { r.line = c.lines.first ?? "" }
+        if !c.sources.contains(r.source) { r.source = c.sources.first ?? "ExposureActive" }
+        if !c.hasInverter { r.invert = false }
+        if let d = c.delayRange { r.delay = min(max(r.delay, d.lowerBound), d.upperBound) } else { r.delay = 0 }
+        if let d = c.durationRange { r.duration = min(max(r.duration, d.lowerBound), d.upperBound) } else { r.duration = 0 }
+        return r
+    }
+}
+
+/// The value of a camera feature the app has no named control for.
+public enum FeatureValue: Equatable, Sendable {
+    case flag(Bool)
+    case number(Double)
+    case text(String)
+}
+
+/// One writable GenICam feature, with its range or choices and the value the camera holds. The panel lists these
+/// under `group`, so a feature needs no code of its own in the app.
+public struct CameraFeature: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case toggle
+        case integer(min: Double, max: Double)
+        case real(min: Double, max: Double)
+        case choice([String])
+    }
+    /// The feature name, which is also the key under which the app saves the value.
+    public var id: String
+    public var label: String
+    public var group: String
+    public var help: String
+    public var kind: Kind
+    public var value: FeatureValue
+    /// The value shown is the camera's value divided by `scale`, in `unit` (bytes per second shown as MB/s).
+    public var unit = ""
+    public var scale = 1.0
+    /// False for a setting that should not come back at the next connection (a test pattern).
+    public var remember = true
+    public init(id: String, label: String, group: String, help: String, kind: Kind, value: FeatureValue, unit: String = "", scale: Double = 1) {
+        self.id = id; self.label = label; self.group = group; self.help = help; self.kind = kind; self.value = value
+        self.unit = unit; self.scale = scale
+    }
 }
 
 public enum FrameKind: String, CaseIterable, Identifiable, Sendable {
@@ -357,6 +436,8 @@ public protocol CameraBackend: AnyObject {
     /// Starts an exposure that waits for a manual trigger (`TriggerSource.manual`).
     func sendSoftTrigger() throws
     func setTriggerOutput(_ o: TriggerOutput) throws
+    /// Sets an output line to show the exposure (or another source) for a flash or a log; `Capabilities.strobe` says which.
+    func setStrobe(_ s: StrobeSetup) throws
     /// Selects the pixel depth of the frames the camera sends (8 or 16), for cameras whose capabilities list both.
     func setBitDepth(_ bits: Int) throws
     /// The general-purpose I/O lines, or nil when the camera has none.
@@ -409,6 +490,7 @@ public extension CameraBackend {
     func setTrigger(_ t: TriggerSetup) throws { if t.source != .software { throw CameraError("this camera has no external trigger") } }
     func sendSoftTrigger() throws { throw CameraError("this camera has no software trigger") }
     func setTriggerOutput(_ o: TriggerOutput) throws { throw CameraError("this camera has no trigger output") }
+    func setStrobe(_ s: StrobeSetup) throws { throw CameraError("this camera has no output line") }
     func setBitDepth(_ bits: Int) throws { if bits != 16 { throw CameraError("this camera sends 16-bit frames only") } }
     func gpioState() throws -> GpioState? { nil }
     func setGpioDirection(_ mask: Int) throws { throw CameraError("this camera has no GPIO lines") }

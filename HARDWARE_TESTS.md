@@ -82,7 +82,7 @@ The backend has never run on a camera. Start with `astrocheck info` and read the
 - Filter wheel. The ini file names appear, the wheel moves to each filter, FILTER in the FITS header matches, and Reinit reads the list again. The wheel position at connection is unknown, so the menu shows "Not set" until the first change.
 - Shutter and preflash are written for cameras that report them (CCD models) and were not written with a CMOS camera in mind. Check them only if the camera reports them.
 - GPS. If the camera has a module, the status line shows a fix, and DATE-OBS from `gxccd_get_image_time_stamp` is within a second of the computer clock. It is not known whether the stamp is the start or the end of the exposure; the backend treats it as the start.
-- Hardware trigger. The exposure waits, a pulse starts it, and Stop ends the wait without hanging the window.
+- Hardware trigger, now the Trigger row of the Exposure panel (External). The exposure waits with "Waiting for trigger", a pulse starts it, a frame arrives with TRIGGER = 'external', and Stop ends the wait without hanging the window. The panel offers no Button, edge or level choice, and the old toggle in All camera options is gone.
 - Stop in the middle of a long exposure (`gxccd_abort_exposure` with no download), then a new exposure: the old frame does not come back.
 - Unplug during an exposure and during a loop. The tab shows a hollow dot and reconnects at replug.
 - A scan with the camera open and a loop running does not disturb the loop (the app skips the driver while a camera exposes).
@@ -99,3 +99,21 @@ Not yet run on the camera. The code was checked against Aravis's fake GigE camer
 - Do the chunk values (ExposureTime, Gain) match the read-back values? `ASTRO_DEBUG=1` prints dropped frames, and a "trusting the frames" warning means they do not.
 - The unit and range of the gain and the black level, the pixel size (the sensor's datasheet value goes in `Aravis.swift` if the camera reports none), and whether binning needs equal x and y.
 - Pull the Ethernet cable during a loop: the tab shows a hollow dot within a few seconds, and reconnects when the cable is back.
+
+## Aravis triggers, output line and features (2026-12-30 changes, checked against the fake camera and the simulator only)
+
+The fake GigE camera has Line0, one edge mode and no strobe, stored settings or listed features, so everything below that needs them is untested. `astrocheck armed` runs the trigger steps from the command line.
+
+- Chameleon, Trigger row: Software, Button and External appear, with Input 0, 2 and 3 (the camera's Line0, Line2 and Line3), Start on Edge or Level, Signal Rising or Falling, and a Delay in µs. Compare with the TriggerSource and TriggerActivation entries in wxPropView or `arv-tool features`.
+- Chameleon, Software: single exposures and the 2 s, 1 s, 2 ms, 0.5 ms sequence still return each frame at its own time, as before.
+- Chameleon, Button: Expose shows "Waiting for trigger" and Trigger Now. The frame arrives after the press, TRIGGER reads 'button', and Stop during the wait leaves the camera ready for a Software exposure.
+- Chameleon, External, rising edge on Line0: drive the input from a signal generator. A frame arrives on each edge and Expose 5 takes five. Repeat for falling edge and for Line2 and Line3 where the camera has them. The frame's EXPTIME is the camera's chunk value.
+- Chameleon, External, Delay 1000 µs: the exposure starts about 1 ms after the edge (check with the output line on a scope). Delay 0 switches TriggerDelayEnabled off.
+- Chameleon, External, Level: the camera exposes from the active edge to the other (ExposureMode TriggerWidth), and EXPTIME is the pulse width. After the run, Software and Loop work again, which needs ExposureMode back at Timed.
+- Chameleon, Loop with a trigger set: Loop repeats triggered exposures and the panel says the live stream is off. With Software it streams as before.
+- Output line (All camera options): switch it on for Line1 with ExposureActive and check the exposure on a scope. Try Invert, Delay and Duration on cameras that list them. Note which features the Chameleon reports only after the line is an output (StrobeDelay and StrobeDuration are not available while the line is an input, so those rows may not appear). Quit, power-cycle and start: the line comes back as it was left.
+- Link limit (DeviceLinkThroughputLimit, with DeviceLinkThroughputLimitMode where the camera has it): at 50 MB/s the frame rate in Mono16 falls to the limit. At the maximum the rate is back to 31 frames/s. The value returns after a power cycle.
+- Black level clamp and Defect pixel correction: each row appears only if the camera has the feature. Switch the clamp off and take a dark at gain 20 dB: the mean moves. Switch defect correction off and look for hot pixels in a dark.
+- Sharpness, HDR mode, Shutter mode and Test pattern appear only where the camera reports them. A test pattern is not restored at the next connection.
+- Gamma (GigE and other cameras that have it): 1 is linear. A value above 1 changes the counts, the collapsed panel shows "gamma 1.4", and the value returns at connection.
+- Stored settings: Load UserSet1 changes the settings and the panel reads them back. Save writes the current settings into UserSet1 (confirm first). Switch the camera off and on with Start with set to UserSet1: the settings are back. Save is disabled for Default. Check that a saved set does not leave the camera in trigger mode.

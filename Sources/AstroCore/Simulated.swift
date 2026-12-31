@@ -98,6 +98,13 @@ public final class SimulatedCamera: CameraBackend {
     /// ASTRO_SIM_ZWO=1 makes the simulator report a ZWO camera's controls (fan, hub, generic list, full trigger modes);
     /// otherwise it reports an Atik's (GPIO, one external trigger).
     let simZWO = ProcessInfo.processInfo.environment["ASTRO_SIM_ZWO"] != nil
+    /// ASTRO_SIM_CHAM=1 makes the simulator report a GenICam camera's controls: trigger lines and delay, an output
+    /// line, stored settings and the listed features, as a Chameleon3 or a GigE Vision camera does.
+    let simCham = ProcessInfo.processInfo.environment["ASTRO_SIM_CHAM"] != nil
+    var simSettings = CameraSettings()
+    var simFeatures: [String: FeatureValue] = [:]
+    var simUserSetDefault = "Default"
+    var simStrobe = StrobeSetup()
     var simBits = 16
     var simTrigger = TriggerSetup()
     var simGpio = GpioState(lines: 4, direction: 0, values: 0)

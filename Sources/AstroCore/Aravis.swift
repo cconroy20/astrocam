@@ -97,23 +97,23 @@ enum PFNC {
 }
 
 public final class AravisCamera: CameraBackend {
-    private var cam: UnsafeMutablePointer<ArvCamera>?
+    var cam: UnsafeMutablePointer<ArvCamera>?
     public private(set) var properties = CameraProperties()
-    private var caps = ChameleonCaps()
+    var caps = ChameleonCaps()
     private var stream: UnsafeMutablePointer<ArvStream>?
-    private var acquiring = false
+    var acquiring = false
     private var live = false
-    private var needFlush = true                         // the next acquisition starts with a frame exposed with old settings
+    var needFlush = true                         // the next acquisition starts with a frame exposed with old settings
     private var lastExposure = 0.0
     private var skip = 0                                 // frames to drop when the camera cannot report its settings per frame
-    private var canTrigger = false                       // software trigger available: single exposures start on command
-    private var triggered = false                        // the running acquisition waits for a software trigger
-    private var exposing = false                         // a triggered exposure is under way
+    var canTrigger = false                       // software trigger available: single exposures start on command
+    var triggered = false                        // the running acquisition waits for a software trigger
+    var exposing = false                         // a triggered exposure is under way
     private var retriggers = 0
     private var parser: OpaquePointer?                   // reads the exposure time and gain the camera attaches to each frame
     private var chunkExposure = false, chunkGain = false
-    private var pending: OpaquePointer?                  // a received buffer waiting for `finish`
-    private var expStart = Date(), readBack = 0.0
+    var pending: OpaquePointer?                  // a received buffer waiting for `finish`
+    var expStart = Date(), readBack = 0.0
     private var bin = 1
     private var region = Subframe(x: 0, y: 0, width: 0, height: 0)
     private var current = CameraSettings()               // the settings as last read back
@@ -126,13 +126,22 @@ public final class AravisCamera: CameraBackend {
     private var staleRisk = false                        // a retrigger may have left a second frame in flight
     private var chunkUntrusted = false                   // the chunk values disagree with the read-back ones: use the frame status only
     private var lastGood = Date()                        // live: when a frame last matched the settings
-    private var dead = false                             // the camera stopped answering: skip register writes when closing
+    var dead = false                             // the camera stopped answering: skip register writes when closing
     private var aliveAt = Date.distantPast, aliveValue = true
     private var exposureIncrement = 0.0                  // the camera's exposure step (seconds)
     private var isGigE = false, network = false           // a GigE Vision camera; opened through the network scan's interface
     private var decimation = 1
     private var flir = false                              // a FLIR / Point Grey camera, the one this layer was first tested on
     private var packetSize = 0
+    // Triggers, output line and features (AravisFeatures.swift).
+    var trigger = TriggerSetup()                         // what the next exposure waits for
+    var armed: TriggerSetup?                             // what the open acquisition was armed with
+    var waitingForTrigger = false                        // armed for a button or external trigger that has not come
+    var exposureTrigger: String?                         // how the exposure now under way was started, for the header
+    var triggerCaps: TriggerCaps?
+    var strobeCaps: StrobeCaps?
+    var levelViaWidth = false                            // level triggers use ExposureMode TriggerWidth (FLIR)
+    var widthActive = false                              // ExposureMode is TriggerWidth now
     private var resentSeen: UInt64 = 0, missingSeen: UInt64 = 0, failuresSeen: UInt64 = 0   // stream counts already reported
     private var netWarnAt = Date.distantPast, statsAt = Date.distantPast
 
@@ -155,7 +164,7 @@ public final class AravisCamera: CameraBackend {
     public func cancel() {
         cancelLock.lock(); canceled = true; cancelLock.unlock()
     }
-    private var isCanceled: Bool {
+    var isCanceled: Bool {
         cancelLock.lock(); defer { cancelLock.unlock() }
         return canceled
     }
@@ -163,7 +172,7 @@ public final class AravisCamera: CameraBackend {
         cancelLock.lock(); canceled = false; cancelLock.unlock()
     }
     private var warnings: [String] = []                 // guarded by cancelLock
-    private func warnOnce(_ message: String) {
+    func warnOnce(_ message: String) {
         FileHandle.standardError.write("Aravis: \(message)\n".data(using: .utf8)!)
         cancelLock.lock(); warnings.append(message); cancelLock.unlock()
     }
@@ -182,7 +191,7 @@ public final class AravisCamera: CameraBackend {
         if let c = cam { g_object_unref(UnsafeMutableRawPointer(c)); cam = nil }
     }
 
-    private func c() throws -> UnsafeMutablePointer<ArvCamera> {
+    func c() throws -> UnsafeMutablePointer<ArvCamera> {
         guard let c = cam else { throw CameraError("camera not connected") }
         return c
     }
@@ -336,15 +345,9 @@ public final class AravisCamera: CameraBackend {
         return true
     }
 
-    private func setTrigger(_ on: Bool) throws {
-        guard canTrigger, let c = cam else { return }
-        try gcall("trigger mode") { arv_camera_set_string(c, "TriggerMode", on ? "On" : "Off", $0) }
-        if on { try gcall("trigger source") { arv_camera_set_string(c, "TriggerSource", "Software", $0) } }
-    }
-
     /// Waits until the camera will accept a trigger, then sends it. The wait is bounded by the exposure still in
     /// progress plus its readout; it ends early on `cancel()` and throws when the camera never becomes ready.
-    private func fire() throws {
+    func fire() throws {
         let c = try c()
         if hasStatusSelector {
             _ = gtry { arv_camera_set_string(c, "AcquisitionStatusSelector", "FrameTriggerWait", $0) }
@@ -366,7 +369,7 @@ public final class AravisCamera: CameraBackend {
 
     /// Pops every ready buffer and pushes it back, noting the newest frame id: anything at or below it was
     /// triggered before now and is not the result of the exposure about to start.
-    private func drainStream(_ s: UnsafeMutablePointer<ArvStream>) {
+    func drainStream(_ s: UnsafeMutablePointer<ArvStream>) {
         var newest: UInt64?
         while let old = arv_stream_try_pop_buffer(s) {
             let id = arv_buffer_get_frame_id(old)
@@ -387,12 +390,12 @@ public final class AravisCamera: CameraBackend {
         return id > floor || floor - id > 1 << 15 || (id < 1000 && floor >= 1000)
     }
 
-    private func isFeature(_ name: String) -> Bool {
+    func isFeature(_ name: String) -> Bool {
         guard let c = cam else { return false }
         return (gtry { arv_camera_is_feature_available(c, name, $0) } ?? 0) != 0
     }
 
-    private func string(_ name: String) -> String? {
+    func string(_ name: String) -> String? {
         guard let c = cam, isFeature(name) else { return nil }
         return gtry({ arv_camera_get_string(c, name, $0) }).flatMap { $0 }.map { String(cString: $0) }
     }
@@ -471,6 +474,9 @@ public final class AravisCamera: CameraBackend {
         }
         k.isGigE = isGigE
         caps = k
+        triggerCaps = readTriggerCaps()
+        strobeCaps = readStrobeCaps()
+        trigger = triggerCaps?.clamped(trigger) ?? TriggerSetup()
     }
 
     /// Reads one register, at most once a second: the caller may ask on every poll or frame.
@@ -742,7 +748,7 @@ public final class AravisCamera: CameraBackend {
     }
 
     /// Stops the camera and frees the stream and any buffer held.
-    private func teardown(abort: Bool = true) {
+    func teardown(abort: Bool = true) {
         if let p = pending { g_object_unref(UnsafeMutableRawPointer(p)); pending = nil }
         if acquiring, let c = cam, !dead {
             // On a removed device each register write fails at once (libusb answers NO_DEVICE), so these do not
@@ -755,7 +761,12 @@ public final class AravisCamera: CameraBackend {
         triggered = false
         exposing = false
         if let s = stream { g_object_unref(UnsafeMutableRawPointer(s)); stream = nil }
-        if canTrigger, let c = cam, !dead { _ = gtry { arv_camera_set_string(c, "TriggerMode", "Off", $0) } }
+        if canTrigger, let c = cam, !dead {
+            _ = gtry { arv_camera_set_string(c, "TriggerMode", "Off", $0) }
+            if widthActive { _ = gtry { arv_camera_set_string(c, "ExposureMode", "Timed", $0) }; widthActive = false }
+        }
+        armed = nil
+        waitingForTrigger = false
         frameFloor = nil
     }
 
@@ -778,12 +789,13 @@ public final class AravisCamera: CameraBackend {
         if canTrigger {
             // A retrigger may have left a second frame in flight: start from a fresh stream.
             if staleRisk { teardown(); staleRisk = false }
-            if !(acquiring && triggered) || layoutChanges(bin: bin, subframe: subframe) {
+            // A change of trigger source, line, activation or delay needs the acquisition armed again.
+            if !(acquiring && triggered) || layoutChanges(bin: bin, subframe: subframe) || armed != armKey(trigger) {
                 teardown()
                 try configure(exposure: exposure, bin: bin, subframe: subframe)
                 setupChunks()                                   // after any pixel-format change, which can reset them
                 try openStream(buffers: 4)                      // this closes any earlier stream, which sets free running
-                try setTrigger(true)
+                try armTrigger()
                 try startAcquisition(continuous: true)
                 triggered = true
             } else {
@@ -793,7 +805,13 @@ public final class AravisCamera: CameraBackend {
             retriggers = 0
             needFlush = false
             lastExposure = readBack
-            try fire()
+            exposureTrigger = trigger.source == .software ? nil : trigger.summary
+            if trigger.source == .software { try fire(); return }
+            // A button or an external signal starts this exposure: the camera waits, with the settings held now.
+            if let s = stream { drainStream(s) }
+            waitingForTrigger = true
+            exposing = false
+            expStart = Date()
             return
         }
         teardown()
@@ -819,7 +837,9 @@ public final class AravisCamera: CameraBackend {
                 // the chunk values are not used again: the camera reports them differently from its read-back.
                 let complete = arv_buffer_get_status(b) == ARV_BUFFER_STATUS_SUCCESS
                 let fresh = isFresh(b)
-                let match = matchesSettings(b)
+                // An external trigger starts the exposure with the settings armed, and a level trigger sets its own
+                // length, so the chunk values say nothing there.
+                let match = trigger.source == .external ? nil : matchesSettings(b)
                 var ok = complete && fresh && match != false
                 if complete && fresh && match == false && (chunkUntrusted || retriggers >= 2) {
                     if !chunkUntrusted {
@@ -834,6 +854,11 @@ public final class AravisCamera: CameraBackend {
                 if !complete { droppedFrames += 1 }
                 if ok {
                     pending = b; exposing = false
+                    if waitingForTrigger {
+                        waitingForTrigger = false
+                        // The frame began readBack seconds before it arrived; the camera does not say when the signal came.
+                        if trigger.source == .external { expStart = Date().addingTimeInterval(-readBack) }
+                    }
                     if retriggers > 0 { staleRisk = true }
                     let id = arv_buffer_get_frame_id(b)
                     if id > 0, id > (frameFloor ?? 0) { frameFloor = id }
@@ -845,9 +870,10 @@ public final class AravisCamera: CameraBackend {
             }
         }
         if pending != nil { return ExposureProgress(ready: true, phase: .idle) }
+        if waitingForTrigger { return ExposureProgress(phase: .waiting, awaitingTrigger: true) }
         let t = Date().timeIntervalSince(expStart)
         if t < readBack { return ExposureProgress(phase: .exposing, remaining: readBack - t) }
-        if triggered, t > readBack + 1, retriggers < 2 {           // the frame never came: take it again
+        if triggered, trigger.source != .external, t > readBack + 1, retriggers < 2 {           // the frame never came: take it again
             retriggers += 1
             do { try fire() } catch { return ExposureProgress(phase: isCanceled ? .idle : .error) }
             return ExposureProgress(phase: .exposing, remaining: readBack)
@@ -983,6 +1009,7 @@ public final class AravisCamera: CameraBackend {
         var f = Frame(pixels: out, width: w, height: h, x: region.x, y: region.y, binX: eff, binY: eff)
         f.decimation = decimation
         if let p = bayerName, eff == 1 { f.bayerPattern = Self.shifted(p, x: region.x, y: region.y, mirrorX: current.reverseX && w % 2 == 0, mirrorY: current.reverseY && h % 2 == 0) }
+        f.trigger = exposureTrigger
         f.exposure = chunkValues(b).exposure ?? readBack       // the camera's own figure when it attaches one
         f.kind = .light
         f.bitDepth = bits
@@ -1015,6 +1042,8 @@ extension AravisCamera {
         c.driver = .aravis
         c.hasCooling = false; c.hasPresets = false; c.hasReadoutSpeed = false; c.hasAdvanced = false
         c.chameleon = caps
+        c.trigger = triggerCaps
+        c.strobe = strobeCaps
         return c
     }
     public func cooling() throws -> CoolingInfo { throw CameraError("no cooler") }
@@ -1027,13 +1056,22 @@ extension AravisCamera {
     public func setReadoutSpeed(_ speed: ReadoutSpeed) throws { throw CameraError("no readout speed") }
     public func advanced() -> AdvancedState {
         var a = AdvancedState()
-        guard isGigE, let c = cam else { return a }
+        guard let c = cam else { return a }
+        a.features = readFeatures()
+        a.userSetDefault = userSetDefault()
+        guard isGigE else { return a }
         let st = streamCounts()
         a.gige = GigEState(packetSize: packetSize, packetDelayNs: Int(gtry { arv_camera_gv_get_packet_delay(c, $0) } ?? 0),
                            address: properties.address, resent: st.resent, missing: st.missing, failed: st.failed)
         return a
     }
     public func set(_ setting: AdvancedSetting) throws {
+        switch setting {
+        case .feature(let name, let value): try setFeature(name, value); return
+        case .userSetSave(let name): try saveUserSet(name); return
+        case .userSetDefault(let name): try setUserSetDefault(name); return
+        default: break
+        }
         guard isGigE, let c = cam else { throw CameraError("not available on this camera") }
         switch setting {
         case .gigePacketSize(let size):

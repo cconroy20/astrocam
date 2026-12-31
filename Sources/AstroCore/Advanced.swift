@@ -19,6 +19,8 @@ public struct Capabilities: Sendable {
     public var zwo: ZWOCaps?
     /// The triggers the camera takes, nil when it has no trigger input.
     public var trigger: TriggerCaps?
+    /// The output lines of a GenICam camera, nil when it has none.
+    public var strobe: StrobeCaps?
     /// The pixel depths the camera sends, e.g. [16, 8]; one entry means no choice.
     public var bitDepths: [Int] = [16]
     /// Number of general-purpose I/O lines, 0 when the camera has none.
@@ -97,6 +99,10 @@ public struct AdvancedState: Sendable {
     public var zwo: ZWOState?
     public var moravian: MoravianState?
     public var gige: GigEState?
+    /// The writable GenICam features the camera has that the app has no named control for, with their values.
+    public var features: [CameraFeature] = []
+    /// The camera's stored settings: the set that loads at power-up. Empty when the camera has none.
+    public var userSetDefault: String?
 }
 
 /// A GigE Vision camera's stream: the packet size and delay in use, and what the stream has lost since it started.
@@ -126,6 +132,12 @@ public enum AdvancedSetting: Sendable {
     // GigE Vision cameras
     case gigePacketSize(Int)                    // bytes; 0 negotiates the largest the path carries
     case gigePacketDelay(Int)                   // inter-packet delay, nanoseconds
+    /// A GenICam feature listed in `AdvancedState.features`, by name.
+    case feature(String, FeatureValue)
+    /// Writes the camera's current settings to one of its stored sets (UserSetSave).
+    case userSetSave(String)
+    /// The stored set the camera loads at power-up (UserSetDefault).
+    case userSetDefault(String)
 }
 
 extension AtikSDKCamera {
@@ -192,7 +204,21 @@ extension SimulatedCamera {
         var c = Capabilities(cameraFlags: 1 | 2 | 4 | 8 | 64 | 256, ccdFlags: 0, coolingFlags: 0x1f, color: false, continuousSupported: false, driver: .sim)
         c.bitDepths = [16, 8]
         var t = TriggerCaps(); t.manual = true; t.external = true
-        if simZWO {
+        if simCham {
+            c.hasCooling = false; c.hasPresets = false; c.hasReadoutSpeed = false; c.hasAdvanced = false; c.bitDepths = [16]
+            t.modes = [(.edge, .high), (.edge, .low), (.level, .high), (.level, .low)]
+            t.lines = ["Line0", "Line2", "Line3"]; t.delayRange = 0...2_000_000
+            var k = ChameleonCaps()
+            k.gainMin = 0; k.gainMax = 48; k.blackMin = 0; k.blackMax = 12.5; k.gammaMin = 0.5; k.gammaMax = 4
+            k.pixelFormats = ["Mono8", "Mono12p", "Mono16"]; k.maxBin = 2; k.frameRateMin = 1; k.frameRateMax = 60
+            k.hasReverse = true; k.hasTemperature = true; k.maxDecimation = 2; k.hasLUT = true
+            k.userSets = ["Default", "UserSet1", "UserSet2"]
+            c.chameleon = k
+            var o = StrobeCaps()
+            o.lines = ["Line1", "Line2"]; o.sources = ["ExposureActive", "FrameTriggerWait"]; o.hasInverter = true
+            o.delayRange = 0...1_000_000; o.durationRange = 0...1_000_000
+            c.strobe = o
+        } else if simZWO {
             t.modes = [(.edge, .high), (.edge, .low), (.level, .high), (.level, .low)]; t.output = true
             c.hasAdvanced = false
             var z = ZWOCaps()
@@ -219,6 +245,22 @@ extension SimulatedCamera {
         let w: (Int) -> [UInt8] = { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
         var s = AdvancedState(preview: simPreview, hotPixelRemoval: simHotPixels, darkMode: false)
         if simZWO { var z = simZWOState; z.controls = simControls; s.zwo = z; return s }
+        if simCham {
+            func f(_ id: String, _ label: String, _ group: String, _ kind: CameraFeature.Kind, _ v: FeatureValue, unit: String = "", scale: Double = 1) -> CameraFeature {
+                var x = CameraFeature(id: id, label: label, group: group, help: "Simulated \(label.lowercased()).", kind: kind, value: simFeatures[id] ?? v, unit: unit, scale: scale)
+                x.remember = id != "TestPattern"
+                return x
+            }
+            s.features = [
+                f("DeviceLinkThroughputLimit", "Link limit", "Link", .integer(min: 1_000_000, max: 380_000_000), .number(380_000_000), unit: "MB/s", scale: 1e6),
+                f("BlackLevelClampingEnable", "Black level clamp", "Image processing", .toggle, .flag(true)),
+                f("pgrDefectPixelCorrectionEnable", "Defect pixel correction", "Image processing", .toggle, .flag(true)),
+                f("Sharpness", "Sharpness", "Image processing", .integer(min: 0, max: 4095), .number(1024)),
+                f("TestPattern", "Test pattern", "Diagnostics", .choice(["Off", "GreyHorizontalRamp", "DiagonalRamp"]), .text("Off")),
+            ]
+            s.userSetDefault = simUserSetDefault
+            return s
+        }
         let g = (try? gainState()) ?? GainState()
         let values: [UInt16: [UInt8]] = [
             1: w(Int(g.mode.code)), 2: [1] + w(0) + w(200), 3: [1] + w(70) + w(400), 4: [1] + w(300) + w(1000),
@@ -244,7 +286,25 @@ extension SimulatedCamera {
         case .zwoAntiDew(let v): simZWOState.antiDew = v
         case .zwoControl(let t, let v): simControls[t] = v
         case .coolerPower: break
+        case .feature(let n, let v) where simCham: simFeatures[n] = v
+        case .userSetSave where simCham: break
+        case .userSetDefault(let n) where simCham: simUserSetDefault = n
         default: throw CameraError("not available on this camera")
         }
+    }
+
+    public func settings() throws -> CameraSettings? {
+        guard simCham else { return nil }
+        if simSettings.pixelFormat.isEmpty { simSettings.pixelFormat = "Mono16"; simSettings.blackLevel = 0; simSettings.gain = 0 }
+        return simSettings
+    }
+    public func apply(_ s: CameraSettings) throws -> CameraSettings {
+        guard simCham else { throw CameraError("this camera has no such settings") }
+        simSettings = s; simSettings.loadUserSet = nil
+        return simSettings
+    }
+    public func setStrobe(_ s: StrobeSetup) throws {
+        guard simCham else { throw CameraError("this camera has no output line") }
+        simStrobe = s
     }
 }
