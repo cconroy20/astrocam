@@ -76,17 +76,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         if let t = env["ASTRO_TEST"] { MainActor.assumeIsolated { runShutdownTest(t) }; return }
+        if let b = env["ASTRO_BENCH"] { MainActor.assumeIsolated { runMultiBench(sessions, spec: b) }; return }
         MainActor.assumeIsolated {
             let looping = env["ASTRO_LOOP"] != nil
             func startFrames(_ m: CameraModel, _ exposure: Double?) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     MainActor.assumeIsolated {
                         if let e = exposure { m.exposure = e }
+                        if env["ASTRO_TRIGGER"] == nil { m.trigger = TriggerSetup() }     // not a trigger left saved by an earlier test
                         m.expose(loop: looping)
                     }
                 }
             }
-            if env["ASTRO_SIM"] != nil || env["ASTRO_SIM2"] != nil {
+            if env["ASTRO_SIM"] != nil || env["ASTRO_SIM2"] != nil || env["ASTRO_SIMS"] != nil {
                 let scene = env["ASTRO_SCENE"].flatMap { SimSceneKind(rawValue: $0) }
                 let m = sessions.openSimulator(scene: scene)
                 if env["ASTRO_BGMODEL"] != nil { m.bgShowModel = true }
@@ -94,6 +96,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if env["ASTRO_SIM2"] != nil {
                     let m2 = sessions.openSimulator(scene: env["ASTRO_SCENE2"].flatMap { SimSceneKind(rawValue: $0) })
                     startFrames(m2, env["ASTRO_EXP2"].flatMap(Double.init))
+                }
+                // ASTRO_SIMS=N opens N simulator tabs in all.
+                for i in 1..<max(1, Int(env["ASTRO_SIMS"] ?? "") ?? 0) {
+                    startFrames(sessions.openSimulator(scene: i % 2 == 1 ? .galaxies : .stars), nil)
                 }
                 if env["ASTRO_WITH_CAMERAS"] != nil {
                     sessions.start()
@@ -123,6 +129,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait - 1.5) {
             MainActor.assumeIsolated {
                 if let n = env["ASTRO_TAB"].flatMap(Int.init), self.sessions.tabs.indices.contains(n) { self.sessions.activate(self.sessions.tabs[n]) }
+                // ASTRO_MULTI=grid shows the All cameras tab; ASTRO_MULTI=N shows camera N (from 0) alone in it.
+                if let mm = env["ASTRO_MULTI"] {
+                    self.sessions.showAllCameras()
+                    if let n = Int(mm), self.sessions.tabs.indices.contains(n) { self.sessions.multiState.solo = self.sessions.tabs[n].id }
+                }
                 guard let m = self.model else { return }
                 if let s = env["ASTRO_STAR"]?.split(separator: ",").compactMap({ Double($0) }), s.count == 2 {
                     m.measureStar(at: CGPoint(x: s[0], y: s[1]))
@@ -210,12 +221,13 @@ struct RootView: View {
             ZStack {
                 if sessions.tabs.isEmpty { EmptyTabs(sessions: sessions) }
                 ForEach(sessions.tabs, id: \.id) { m in
-                    let on = m.id == sessions.active?.id
+                    let on = m.id == sessions.active?.id && !sessions.multiFront
                     ContentView(model: m)
                         .opacity(on ? 1 : 0)
                         .allowsHitTesting(on)
                         .zIndex(on ? 1 : 0)
                 }
+                if sessions.multiOpen && sessions.multiFront { MultiView(sessions: sessions, state: sessions.multiState).zIndex(2) }
             }
         }
         .background(Theme.panel)
@@ -257,6 +269,7 @@ struct TabBar: View {
     var body: some View {
         HStack(spacing: 0) {
             ForEach(sessions.tabs, id: \.id) { m in TabChip(model: m, sessions: sessions) }
+            if sessions.multiOpen { MultiChip(sessions: sessions) }
             Menu {
                 ForEach(sessions.available) { d in
                     Button("\(d.name)  \(d.serial)  (\(d.driver.label))") { sessions.activate(sessions.openTab(d)) }
@@ -283,7 +296,7 @@ struct TabChip: View {
     @ObservedObject var model: CameraModel
     @ObservedObject var sessions: Sessions
     var body: some View {
-        let on = model.id == sessions.active?.id
+        let on = model.id == sessions.active?.id && !sessions.multiFront
         HStack(spacing: 7) {
             StatusDot(status: model.status)
             Text(model.title).font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
@@ -645,7 +658,10 @@ struct AstrocamApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Open FITS…") { sessions.active?.openFile() }.keyboardShortcut("o")
                 Button("New Simulator Tab") { sessions.openSimulator() }.keyboardShortcut("t")
-                Button("Close Tab") { if let m = sessions.active { sessions.close(m) } }.keyboardShortcut("w").disabled(sessions.active == nil)
+                Button("Close Tab") { sessions.closeFront() }.keyboardShortcut("w").disabled(sessions.active == nil && !sessions.multiOpen)
+            }
+            CommandGroup(after: .toolbar) {
+                Button("Show All Cameras") { sessions.showAllCameras() }.keyboardShortcut("m", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Save Frame") { sessions.active?.save() }.keyboardShortcut("s")

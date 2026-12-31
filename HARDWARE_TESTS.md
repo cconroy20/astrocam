@@ -117,3 +117,12 @@ The fake GigE camera has Line0, one edge mode and no strobe, stored settings or 
 - Sharpness, HDR mode, Shutter mode and Test pattern appear only where the camera reports them. A test pattern is not restored at the next connection.
 - Gamma (GigE and other cameras that have it): 1 is linear. A value above 1 changes the counts, the collapsed panel shows "gamma 1.4", and the value returns at connection.
 - Stored settings: Load UserSet1 changes the settings and the panel reads them back. Save writes the current settings into UserSet1 (confirm first). Switch the camera off and on with Start with set to UserSet1: the settings are back. Save is disabled for Default. Check that a saved set does not leave the camera in trigger mode.
+
+## All cameras tab (2026-12-30, simulator only so far)
+
+- Open two or more real cameras and start Loop on each. Choose View > Show All Cameras. Each tile shows its camera's frames, and the frame rate in the header matches the rate on the camera's own tab.
+- Compare the loop frame rate of each camera with the tab closed and open, at the camera's full frame size. It should not change. A ZWO or Chameleon stream at its maximum rate is the hardest case.
+- Change the stretch, the levels or the color map in one camera tab: the tile follows at the next frame.
+- Unplug one camera during the loop: its tile shows a hollow dot and "Not connected", and the other tiles keep running. Plug it back in: the tile resumes.
+- Set a hardware trigger on one camera and press Expose: its tile reads "Waiting for trigger".
+- Hide a camera in the Cameras menu and close its tab: the tile and the menu entry go away. Close the All cameras tab during a loop: no camera stops.

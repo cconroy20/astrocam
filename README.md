@@ -44,6 +44,8 @@ At launch the app asks the three libraries for cameras on USB and opens a tab fo
 
 Each tab has its own camera, queues, exposure, gain, display settings, zoom, subframe, loop, save folder and frame counter. Settings are saved per camera, by driver and serial number. Tabs run at the same time. A tab title gives the model and the end of the serial number. The dot shows idle, exposing or streaming, error, or disconnected. Menu commands and shortcuts (⌘↩ expose, ⌘L loop, ⌘. stop, ⌘S save, ⌘0 fit) act on the tab in front. ⇧⌘] and ⇧⌘[ move between tabs.
 
+View > Show All Cameras (⇧⌘M) opens one more tab, All cameras, with a tile for each open camera tab in a grid that fits the window. A tile shows the camera's latest frame with the stretch, levels and color map of that camera's own tab, and a header with the camera name, status dot, frame type and exposure, frame number, frame rate while looping, and "Waiting for trigger" or the last error. Click a header to go to that camera's tab. Double click a tile to show it alone, and double click again for the grid. The Cameras menu in the tab, or the eye button on a tile, hides cameras from the grid. The tab is display only: the controls, the cursor readout and the measurements stay in the camera tabs. A tile costs no render of its own, because it reuses the image its camera tab already rendered. The tiles exist only while the tab is in front. Closing the tab (× or ⌘W) never touches a camera.
+
 The last camera used comes to the front at launch. The app remembers it by serial number.
 
 ## The controls
@@ -161,12 +163,12 @@ The FITS files hold raw 16-bit unsigned data (BITPIX 16, BZERO 32768; background
 - `Sources/CMoravian`: the gxccd header and the `dlopen` shim for Moravian cameras
 - `Sources/CAravis`: the Aravis header and module map (flags come from pkg-config)
 - `Sources/AstroCore`: the camera layer (`Camera.swift` types and protocol, `Aravis.swift`, `GigE.swift` (network discovery and connection by address), `ZWO.swift`, `Moravian.swift`, `Advanced.swift` for the Atik SDK camera, `Simulated.swift`, `Devices.swift`), FITS reading and writing, statistics, star measurement and display rendering
-- `Sources/Astrocam`: the SwiftUI app (`Sessions.swift` holds the tabs and the scan, `Model.swift` is the state of one tab)
+- `Sources/Astrocam`: the SwiftUI app (`Sessions.swift` holds the tabs and the scan, `Model.swift` is the state of one tab, `MultiView.swift` is the All cameras tab)
 - `Sources/astrocheck`: the command-line smoke test
 - `Vendor/lib`: Atik's arm64 library (from INDI's indi-3rdparty/libatik, SDK 2025.11.11), ZWO's (indi-3rdparty/libasi, SDK 1.41), Moravian's (indi-3rdparty/libmicam, gxccd 0.11.3) and libusb, with @rpath install names
 - `tools/make_icon.swift`: draws the app icon
 
-For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` draws the window into a PNG and quits. `ASTRO_SIM=1` opens a simulator tab and takes a frame, `ASTRO_SIM2=1` opens a second simulator tab (with `ASTRO_SCENE2` and `ASTRO_EXP2`), `ASTRO_WITH_CAMERAS=1` also scans for cameras, `ASTRO_LOOP=1` loops, `ASTRO_TAB=N` brings tab N to the front, and `ASTRO_OPEN=file.fits` opens a file. `App.swift` lists the others.
+For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` draws the window into a PNG and quits. `ASTRO_SIM=1` opens a simulator tab and takes a frame, `ASTRO_SIM2=1` opens a second simulator tab (with `ASTRO_SCENE2` and `ASTRO_EXP2`), `ASTRO_WITH_CAMERAS=1` also scans for cameras, `ASTRO_LOOP=1` loops, `ASTRO_TAB=N` brings tab N to the front, `ASTRO_SIMS=N` opens N simulator tabs, `ASTRO_MULTI=grid` (or a tab number, for one tile alone) shows the All cameras tab, `ASTRO_BENCH=N,camera|all,seconds` times N looping simulators with a camera tab or the All cameras tab in front, and `ASTRO_OPEN=file.fits` opens a file. `App.swift` lists the others.
 
 ## Known limits
 

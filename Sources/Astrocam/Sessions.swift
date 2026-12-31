@@ -10,6 +10,10 @@ import AstroCore
 final class Sessions: ObservableObject {
     @Published private(set) var tabs: [CameraModel] = []
     @Published private(set) var activeID: UUID?
+    /// The All cameras tab (MultiView.swift): whether it is open, whether it is in front, and what it shows.
+    @Published var multiOpen = false
+    @Published var multiFront = false
+    let multiState = MultiState()
     /// What the last scans saw.
     @Published private(set) var seen: [DeviceInfo] = []
     /// Cameras seen that have no tab, for the + menu.
@@ -211,6 +215,7 @@ final class Sessions: ObservableObject {
 
     func activate(_ m: CameraModel) {
         activeID = m.id
+        multiFront = false
         if let id = m.device?.id { UserDefaults.standard.set(id, forKey: Self.lastKey) }
         objectWillChange.send()
     }
