@@ -74,6 +74,11 @@ final class CanvasView: NSView {
         guard let d = display, bounds.width > 10, bounds.height > 10 else { return }
         scale = min((bounds.width - 16) / CGFloat(d.width), (bounds.height - 16) / CGFloat(d.height))
         origin = CGPoint(x: (bounds.width - CGFloat(d.width) * scale) / 2, y: (bounds.height - CGFloat(d.height) * scale) / 2)
+        // Debug hook for snapshots: ASTRO_ZOOM=S fits to S screen points per image pixel, centered.
+        if let z = ProcessInfo.processInfo.environment["ASTRO_ZOOM"].flatMap(Double.init) {
+            scale = CGFloat(z)
+            origin = CGPoint(x: (bounds.width - CGFloat(d.width) * scale) / 2, y: (bounds.height - CGFloat(d.height) * scale) / 2)
+        }
         needsDisplay = true
     }
 
