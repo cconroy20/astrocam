@@ -108,6 +108,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>$MINOS</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
+  <key>NSLocalNetworkUsageDescription</key><string>Astrocam looks for GigE Vision cameras on your network, and connects to a camera at an address you give. USB cameras need no network access.</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key><array><dict>

@@ -36,9 +36,15 @@ public struct DeviceInfo: Identifiable, Hashable, Sendable {
     public let serial: String
     public var driver: CameraDriver = .atik
     public var deviceID = ""              // Aravis device id
+    /// A GigE Vision camera on the network, with its IPv4 address. A camera typed in by address has no serial
+    /// number until it is open, so its serial is the address.
+    public var network = false
+    public var address = ""
     public var id: String { "\(driver.rawValue)-\(serial.isEmpty ? String(index) : serial)" }
-    public init(index: Int, name: String, serial: String, driver: CameraDriver = .atik, deviceID: String = "") {
+    public init(index: Int, name: String, serial: String, driver: CameraDriver = .atik, deviceID: String = "",
+                network: Bool = false, address: String = "") {
         self.index = index; self.name = name; self.serial = serial; self.driver = driver; self.deviceID = deviceID
+        self.network = network; self.address = address
     }
 }
 
@@ -57,7 +63,10 @@ public struct CameraProperties: Sendable {
     public var hasShutter = false
     /// The largest binning offered for an Atik or the simulator. Binning the SDK refuses is done in the app.
     public var maxBin = 1
-    public var superSpeed: Bool { linkSpeed.isEmpty || linkSpeed.lowercased().contains("super") }
+    /// A GigE Vision camera: its IPv4 address, and the link text is the packet size in use.
+    public var network = false
+    public var address = ""
+    public var superSpeed: Bool { network || linkSpeed.isEmpty || linkSpeed.lowercased().contains("super") }
 }
 
 /// Averages each k × k block of a frame into one pixel. A partial block at the right or bottom edge is dropped.
@@ -275,6 +284,11 @@ public struct Frame: Sendable {
     public var bitDepth = 16
     public var deviceTemperature: Double?
     public var mirrorX = false, mirrorY = false
+    /// The Bayer pattern of a color camera's raw frame as the first two rows read ("RGGB"), after offsets and
+    /// mirroring; nil for monochrome frames and for binned or decimated ones.
+    public var bayerPattern: String?
+    /// Pixels skipped in x and y by the camera's decimation; `binX` and `binY` include it.
+    public var decimation = 1
     /// Electrons per count the SDK reports at the gain of this frame (ZWO cameras).
     public var egain: Double?
     /// How the exposure was started, when it waited for a trigger ("external, rising edge"); nil for a software start.
@@ -401,7 +415,7 @@ public extension CameraBackend {
     func setGpioValues(_ mask: Int) throws { throw CameraError("this camera has no GPIO lines") }
 }
 
-/// What the Chameleon (Aravis) cameras can do, read once at connection.
+/// What the Chameleon and other GenICam (Aravis) cameras can do, read once at connection.
 public struct ChameleonCaps: Sendable {
     public var exposureMin = 0.0001, exposureMax = 60.0           // seconds
     public var gainMin: Double?, gainMax: Double?                  // dB
@@ -414,6 +428,15 @@ public struct ChameleonCaps: Sendable {
     public var xIncrement = 1, yIncrement = 1, widthIncrement = 1, heightIncrement = 1
     public var minWidth = 16, minHeight = 16
     public var hasReverse = false, hasBinningMode = false, hasTemperature = false
+    /// The unit of the black level: the Chameleon reports percent, other cameras often device counts.
+    public var blackUnit = "%"
+    /// Decimation (skipping pixels) as an SFNC camera offers it; 1 when absent.
+    public var maxDecimation = 1
+    public var hasLUT = false
+    /// Names of the camera's stored settings (UserSetSelector entries), empty when it has none.
+    public var userSets: [String] = []
+    /// A GigE Vision camera: packet size, packet delay and the stream's resend counts apply.
+    public var isGigE = false
     public init() {}
     public var hasGain: Bool { gainMin != nil && gainMax != nil }
     public var hasFrameRate: Bool { frameRateMin != nil && frameRateMax != nil }
@@ -430,6 +453,11 @@ public struct CameraSettings: Equatable, Sendable {
     public var gamma: Double?
     public var reverseX = false, reverseY = false
     public var binSum = false              // binning adds the pixels (Additive) instead of averaging them
+    public var decimation = 1              // keep every n-th pixel in x and y (SFNC DecimationHorizontal/Vertical)
+    public var lutEnabled = false          // the camera's look-up table (SFNC LUTEnable)
+    /// A request to load one of the camera's stored settings. `apply` loads it and returns nil here, with every
+    /// other value read back.
+    public var loadUserSet: String?
     public init() {}
 }
 

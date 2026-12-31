@@ -264,6 +264,7 @@ struct TabBar: View {
                 if !sessions.available.isEmpty { Divider() }
                 if let note = ZWOSDK.unavailableNote { Text(note); Divider() }
                 Button("Simulator") { sessions.openSimulator() }
+                Button("Connect by IP Address…") { sessions.promptForAddress() }
                 Button("Scan Again") { sessions.rescanNow() }
             } label: {
                 Image(systemName: "plus").font(.system(size: 12, weight: .semibold)).frame(width: 30, height: 28)
@@ -659,6 +660,8 @@ struct AstrocamApp: App {
                 Button("Previous Tab") { sessions.activateNext(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
                 Divider()
                 Button("Scan for Cameras") { sessions.rescanNow() }
+                Toggle("Look for Network (GigE) Cameras", isOn: Binding(get: { sessions.networkEnabled }, set: { sessions.setNetwork($0) }))
+                Button("Connect by IP Address…") { sessions.promptForAddress() }
                 Button("Disconnect") { sessions.active?.disconnect() }
             }
             ImageCommands(sessions: sessions)

@@ -130,9 +130,13 @@ public enum FITS {
             FITSCard("YBINNING", .int(f.binY)),
             FITSCard("XORGSUBF", .int(f.x), "subframe origin, unbinned pixels"),
             FITSCard("YORGSUBF", .int(f.y), "subframe origin, unbinned pixels"),
-            FITSCard("XPIXSZ", .double(cam.pixelX * Double(f.binX), 3), "micron, binned"),
-            FITSCard("YPIXSZ", .double(cam.pixelY * Double(f.binY), 3), "micron, binned"),
         ]
+        if cam.pixelX > 0 {
+            c += [FITSCard("XPIXSZ", .double(cam.pixelX * Double(f.binX), 3), "micron, binned"),
+                  FITSCard("YPIXSZ", .double(cam.pixelY * Double(f.binY), 3), "micron, binned")]
+        }
+        if let b = f.bayerPattern { c.append(FITSCard("BAYERPAT", .string(b), "Bayer pattern of the raw data, first two rows")) }
+        if f.decimation > 1 { c.append(FITSCard("DECIMATE", .int(f.decimation), "pixels skipped in x and y; included in the binning")) }
         if let t = f.temperature { c.append(FITSCard("CCD-TEMP", .double(t, 2), "C, sensor at exposure start")) }
         if let s = f.setpoint { c.append(FITSCard("SET-TEMP", .double(s, 2), "C, cooler setpoint")) }
         if let g = f.gain {

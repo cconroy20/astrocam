@@ -1,8 +1,9 @@
 import Foundation
 import CAravis
 
-// The Aravis backend: any GenICam camera on USB3 Vision, written against a FLIR (Teledyne) Chameleon3
-// CM3-U3-31S4M. Every call for one camera runs on that camera's own serial queue; nothing here is thread-safe.
+// The Aravis backend: any GenICam camera on USB3 Vision or GigE Vision. It was written against a FLIR (Teledyne)
+// Chameleon3 CM3-U3-31S4M on USB, and extended for a Balluff mvBlueCOUGAR-X on GigE Vision; each feature that not
+// every camera has is checked before it is used. Every call for one camera runs on that camera's own serial queue; nothing here is thread-safe.
 //
 // Units follow GenICam. Aravis takes exposure times in microseconds and gains in dB; this layer takes seconds.
 // Auto exposure and auto gain are switched off at connection. A camera left with auto exposure on returned a
@@ -36,8 +37,9 @@ public enum Aravis {
     }
 
     private static let setup: Void = {
-        // USB only. GigE Vision discovery sends broadcasts, which makes macOS ask for local-network access and
-        // slows the scan; the Chameleon3 is a USB camera.
+        // The global device list is USB only. GigE Vision discovery sends broadcasts, which makes macOS ask for
+        // local-network access and slows the scan. Network cameras have their own scan (see `Network`), which runs
+        // only when the user turned it on, and they are opened through the GigE interface directly.
         arv_disable_interface("GigEVision")
         arv_disable_interface("Fake")
     }()
@@ -69,8 +71,22 @@ public enum Aravis {
     public static func shutdown() { arv_shutdown() }
 }
 
-/// ArvPixelFormat codes (GenICam PFNC) for the monochrome formats this layer converts.
+/// ArvPixelFormat codes (GenICam PFNC) for the formats this layer converts. The monochrome ones come first. A
+/// Bayer format has the layout of the monochrome format of the same depth; its pattern goes to the FITS header.
 enum PFNC {
+    /// Bayer formats by PFNC code: pattern letters and the monochrome code with the same layout.
+    static let bayer: [UInt32: (pattern: String, layout: UInt32)] = {
+        var t: [UInt32: (String, UInt32)] = [:]
+        let order = ["GRBG", "RGGB", "GBRG", "BGGR"]
+        for (i, p) in order.enumerated() {
+            t[0x0108_0008 + UInt32(i)] = (p, 0x0108_0001)                 // Bayer?8
+            t[0x0110_000C + UInt32(i)] = (p, 0x0110_0003)                 // Bayer?10
+            t[0x0110_0010 + UInt32(i)] = (p, 0x0110_0005)                 // Bayer?12
+            t[0x010C_002A + UInt32(i)] = (p, 0x010C_0006)                 // Bayer?12Packed
+            t[0x0110_002E + UInt32(i)] = (p, 0x0110_0007)                 // Bayer?16
+        }
+        return t
+    }()
     static let mono8: UInt32 = 0x0108_0001
     static let mono10: UInt32 = 0x0110_0003
     static let mono10p: UInt32 = 0x010A_0046
@@ -113,13 +129,22 @@ public final class AravisCamera: CameraBackend {
     private var dead = false                             // the camera stopped answering: skip register writes when closing
     private var aliveAt = Date.distantPast, aliveValue = true
     private var exposureIncrement = 0.0                  // the camera's exposure step (seconds)
+    private var isGigE = false, network = false           // a GigE Vision camera; opened through the network scan's interface
+    private var decimation = 1
+    private var flir = false                              // a FLIR / Point Grey camera, the one this layer was first tested on
+    private var packetSize = 0
+    private var resentSeen: UInt64 = 0, missingSeen: UInt64 = 0, failuresSeen: UInt64 = 0   // stream counts already reported
+    private var netWarnAt = Date.distantPast, statsAt = Date.distantPast
 
     public init(device: DeviceInfo) throws {
         Aravis.configure()
         DriverLock.aravis.lock(); defer { DriverLock.aravis.unlock() }       // not during a device-list scan
-        guard let c = try gcall("open \(device.name)", { arv_camera_new(device.deviceID, $0) }) else {
-            throw CameraError("could not open \(device.name)")
+        network = device.network
+        let opened: UnsafeMutablePointer<ArvCamera>?
+        if device.network { opened = try Network.open(device) } else {
+            opened = try gcall("open \(device.name)", { arv_camera_new(device.deviceID, $0) })
         }
+        guard let c = opened else { throw CameraError("could not open \(device.name)") }
         cam = c
         do { try setup(device) } catch { close(); throw error }
     }
@@ -150,6 +175,8 @@ public final class AravisCamera: CameraBackend {
 
     public func close() {
         DriverLock.aravis.lock(); defer { DriverLock.aravis.unlock() }
+        if network { Network.lock.lock() }
+        defer { if network { Network.lock.unlock() } }
         teardown()
         if let p = parser { g_object_unref(UnsafeMutableRawPointer(p)); parser = nil }
         if let c = cam { g_object_unref(UnsafeMutableRawPointer(c)); cam = nil }
@@ -165,46 +192,113 @@ public final class AravisCamera: CameraBackend {
     private func setup(_ device: DeviceInfo) throws {
         let c = try c()
         var w: Int32 = 0, h: Int32 = 0
-        try gcall("sensor size") { arv_camera_get_sensor_size(c, &w, &h, $0) }
+        if gtry({ arv_camera_get_sensor_size(c, &w, &h, $0) }) == nil || w <= 0 || h <= 0 {
+            // No SensorWidth and SensorHeight: the largest image the camera makes is the sensor.
+            var lo: Int32 = 0, hi: Int32 = 0
+            try gcall("sensor size") { arv_camera_get_width_bounds(c, &lo, &hi, $0) }; w = hi
+            try gcall("sensor size") { arv_camera_get_height_bounds(c, &lo, &hi, $0) }; h = hi
+        }
         let vendor = (gtry { arv_camera_get_vendor_name(c, $0) }).flatMap { $0 }.map { String(cString: $0) } ?? ""
         let model = (gtry { arv_camera_get_model_name(c, $0) }).flatMap { $0 }.map { String(cString: $0) } ?? device.name
         let serial = (gtry { arv_camera_get_device_serial_number(c, $0) }).flatMap { $0 }.map { String(cString: $0) } ?? device.serial
+        // The pixel size is not a standard GenICam feature. The Chameleon3 CM3-U3-31S4M (Sony IMX265) has 3.45 µm
+        // pixels; for any other camera that does not report one, the size stays 0 (unknown) and the FITS header
+        // leaves out the pixel size and scale.
+        flir = vendor.lowercased().contains("flir") || vendor.lowercased().contains("point grey") || model.hasPrefix("CM3")
+        let pixel = flir ? 3.45 : 0.0
         properties = CameraProperties(model: model, manufacturer: vendor, serial: serial, width: Int(w), height: Int(h),
-                                      pixelX: 3.45, pixelY: 3.45)
+                                      pixelX: pixel, pixelY: pixel)
         properties.driver = .aravis
         properties.driverVersion = Aravis.version
-        // The pixel size is not a standard GenICam feature. Use it when the camera offers it; the Chameleon3
-        // CM3-U3-31S4M (Sony IMX265) has 3.45 µm pixels.
         for name in ["SensorPixelWidth", "PixelWidth"] where isFeature(name) {
             if let v = gtry({ arv_camera_get_float(c, name, $0) }), v > 0.5, v < 50 { properties.pixelX = v; properties.pixelY = v; break }
         }
         for name in ["SensorPixelHeight", "PixelHeight"] where isFeature(name) {
             if let v = gtry({ arv_camera_get_float(c, name, $0) }), v > 0.5, v < 50 { properties.pixelY = v; break }
         }
-        properties.adcBits = readADCBits()
         properties.linkSpeed = string("U3VCurrentSpeed") ?? ""
+        isGigE = arv_camera_is_gv_device(c) != 0
+        if isGigE {
+            properties.network = true
+            properties.address = device.address
+            setupGigE()
+        }
 
-        // Automatic control off: the exposure and gain asked for are the ones used.
-        try gcall("exposure auto") { arv_camera_set_exposure_time_auto(c, ARV_AUTO_OFF, $0) }
-        if arv_camera_is_gain_available(c, nil) != 0 { try gcall("gain auto") { arv_camera_set_gain_auto(c, ARV_AUTO_OFF, $0) } }
+        // Automatic control off where the camera has it: the exposure and gain asked for are the ones used.
+        if isFeature("ExposureAuto") { _ = gtry { arv_camera_set_exposure_time_auto(c, ARV_AUTO_OFF, $0) } }
+        if arv_camera_is_gain_available(c, nil) != 0, isFeature("GainAuto") { _ = gtry { arv_camera_set_gain_auto(c, ARV_AUTO_OFF, $0) } }
         _ = gtry { arv_camera_set_frame_rate_enable(c, 0, $0) }      // the frame rate follows the exposure time
         // The camera's gamma curve would bend the counts: keep the response linear unless asked.
         if isFeature("GammaEnabled") { _ = gtry { arv_camera_set_boolean(c, "GammaEnabled", 0, $0) } }
+        // The look-up table would remap the counts too: off at connection, on only when asked.
+        if isFeature("LUTEnable") { _ = gtry { arv_camera_set_boolean(c, "LUTEnable", 0, $0) } }
         if isFeature("TriggerSelector") { _ = gtry { arv_camera_set_string(c, "TriggerSelector", "FrameStart", $0) } }
         if isFeature("TriggerMode") { _ = gtry { arv_camera_set_string(c, "TriggerMode", "Off", $0) } }
-        canTrigger = isFeature("TriggerMode") && isFeature("TriggerSource")
+        canTrigger = isFeature("TriggerMode") && isFeature("TriggerSource") && isFeature("TriggerSoftware")
             && gtry({ arv_camera_set_string(c, "TriggerSource", "Software", $0) }) != nil
         setupChunks()
         hasStatusSelector = isFeature("AcquisitionStatusSelector") && isFeature("AcquisitionStatus")
         exposureIncrement = (gtry { arv_camera_get_exposure_time_increment(c, $0) } ?? 0) / 1e6
+        setupTemperature()
 
         readCaps()
-        if properties.adcBits == 0 { properties.adcBits = 12 }       // not reported: the IMX265 is a 12-bit sensor
-        try gcall("binning") { arv_camera_set_binning(c, 1, 1, $0) }
+        properties.adcBits = readADCBits()
+        if properties.adcBits == 0 { properties.adcBits = guessADCBits() }
+        if arv_camera_is_binning_available(c, nil) != 0 { _ = gtry { arv_camera_set_binning(c, 1, 1, $0) } }
         bin = 1
-        try gcall("region") { arv_camera_set_region(c, 0, 0, w, h, $0) }
+        if caps.maxDecimation > 1 { setDecimation(1) }
+        _ = gtry { arv_camera_set_region(c, 0, 0, w, h, $0) }
         region = Subframe(x: 0, y: 0, width: Int(w), height: Int(h))
         current = try readSettings()
+    }
+
+    /// GigE Vision: the largest packet size the path carries (jumbo frames when the adapter allows), and the
+    /// inter-packet delay the user chose.
+    private func setupGigE() {
+        guard let c = cam else { return }
+        if Network.packetSize > 0 {
+            _ = gtry { arv_camera_gv_set_packet_size(c, Int32(Network.packetSize), $0) }
+        } else if gtry({ arv_camera_gv_auto_packet_size(c, $0) }) == nil {
+            warnOnce("could not negotiate a packet size; the camera keeps its own")
+        }
+        packetSize = Int(gtry { arv_camera_gv_get_packet_size(c, $0) } ?? 0)
+        if Network.packetDelayNs > 0 { _ = gtry { arv_camera_gv_set_packet_delay(c, Int64(Network.packetDelayNs), $0) } }
+        properties.linkSpeed = "GigE, \(packetSize) B packets"
+        if packetSize > 0, packetSize < 1400 {
+            warnOnce("the network path carries \(packetSize) byte packets; the frame rate may be low")
+        }
+    }
+
+    /// Picks the sensor for DeviceTemperature when the camera has a selector for it.
+    private func setupTemperature() {
+        guard let c = cam, isFeature("DeviceTemperatureSelector") else { return }
+        var n: UInt32 = 0
+        guard let list = gtry({ arv_camera_dup_available_enumerations_as_strings(c, "DeviceTemperatureSelector", &n, $0) }).flatMap({ $0 }) else { return }
+        defer { g_free(UnsafeMutableRawPointer(mutating: list)) }
+        let names = (0..<Int(n)).compactMap { list[$0].map { String(cString: $0) } }
+        for want in ["Sensor", "Mainboard", "Device"] where names.contains(want) {
+            if gtry({ arv_camera_set_string(c, "DeviceTemperatureSelector", want, $0) }) != nil { return }
+        }
+        if let first = names.first { _ = gtry { arv_camera_set_string(c, "DeviceTemperatureSelector", first, $0) } }
+    }
+
+    /// The converter depth from the pixel formats offered, when the camera does not say: the largest format
+    /// below 16 bits (a 16-bit format on a 12-bit sensor repeats the bits shifted up), else 16.
+    private func guessADCBits() -> Int {
+        func bits(_ f: String) -> Int {
+            f.contains("16") ? 16 : f.contains("12") ? 12 : f.contains("10") ? 10 : f.contains("8") ? 8 : 0
+        }
+        let b = caps.pixelFormats.map(bits).filter { $0 > 0 }
+        return b.filter { $0 < 16 }.max() ?? b.max() ?? 12
+    }
+
+    private func setDecimation(_ d: Int) {
+        guard let c = cam else { return }
+        for f in ["DecimationHorizontal", "DecimationVertical"] where isFeature(f) {
+            _ = gtry { arv_camera_set_integer(c, f, Int64(d), $0) }
+        }
+        decimation = d
+        region = Subframe(x: 0, y: 0, width: 0, height: 0)
     }
 
     /// Asks the camera to attach its exposure time and gain to every frame, so a frame taken with old settings can
@@ -214,7 +308,8 @@ public final class AravisCamera: CameraBackend {
         guard let c = cam, isFeature("ChunkModeActive"), isFeature("ChunkSelector"), isFeature("ChunkEnable") else { return }
         guard gtry({ arv_camera_set_boolean(c, "ChunkModeActive", 1, $0) }) != nil else { return }
         func enable(_ name: String) -> Bool {
-            gtry({ arv_camera_set_string(c, "ChunkSelector", name, $0) }) != nil
+            isFeature("Chunk" + name)                          // the parser reads this feature by name
+                && gtry({ arv_camera_set_string(c, "ChunkSelector", name, $0) }) != nil
                 && gtry({ arv_camera_set_boolean(c, "ChunkEnable", 1, $0) }) != nil
         }
         chunkExposure = enable("ExposureTime")
@@ -322,9 +417,10 @@ public final class AravisCamera: CameraBackend {
             for i in 0..<Int(n) { if let s = list[i] { k.pixelFormats.append(String(cString: s)) } }
             g_free(UnsafeMutableRawPointer(mutating: list))
         }
-        // Only the monochrome formats this layer converts.
+        // The formats this layer converts: monochrome first, then the raw Bayer formats of a color camera.
         let order = ["Mono8", "Mono10", "Mono10p", "Mono12p", "Mono12Packed", "Mono12", "Mono16"]
-        k.pixelFormats = order.filter { k.pixelFormats.contains($0) }
+        let bayer = ["GR", "RG", "GB", "BG"].flatMap { p in ["8", "10", "12", "12Packed", "16"].map { "Bayer\(p)\($0)" } }
+        k.pixelFormats = (order + bayer).filter { k.pixelFormats.contains($0) }
         if arv_camera_is_binning_available(c, nil) != 0 {
             var xl: Int32 = 1, xh: Int32 = 1, yl: Int32 = 1, yh: Int32 = 1
             _ = gtry { arv_camera_get_x_binning_bounds(c, &xl, &xh, $0) }
@@ -352,6 +448,28 @@ public final class AravisCamera: CameraBackend {
         k.hasReverse = isFeature("ReverseX") && isFeature("ReverseY")
         k.hasBinningMode = isFeature("BinningHorizontalMode")
         k.hasTemperature = isFeature("DeviceTemperature")
+        // SFNC black level is in device units unless the camera says percent.
+        if isFeature("BlackLevel") {
+            k.blackUnit = flir ? "%" : ""             // the Chameleon reports percent; trust the camera's own unit when given
+            if let g = arv_device_get_genicam(arv_camera_get_device(c)), let node = arv_gc_get_node(g, "BlackLevel"),
+               g_type_check_instance_is_a(UnsafeMutableRawPointer(node).assumingMemoryBound(to: GTypeInstance.self), arv_gc_float_get_type()) != 0,
+               let u = arv_gc_float_get_unit(OpaquePointer(node)) {
+                if u.pointee != 0 { k.blackUnit = String(cString: u) }
+            }
+        }
+        if isFeature("DecimationHorizontal"), isFeature("DecimationVertical") {
+            var lo: Int64 = 1, hi: Int64 = 1
+            if gtry({ arv_camera_get_integer_bounds(c, "DecimationHorizontal", &lo, &hi, $0) }) != nil { k.maxDecimation = Int(max(1, min(hi, 8))) }
+        }
+        k.hasLUT = isFeature("LUTEnable")
+        if isFeature("UserSetSelector"), isFeature("UserSetLoad") {
+            var n: UInt32 = 0
+            if let list = gtry({ arv_camera_dup_available_enumerations_as_strings(c, "UserSetSelector", &n, $0) }).flatMap({ $0 }) {
+                k.userSets = (0..<Int(n)).compactMap { list[$0].map { String(cString: $0) } }
+                g_free(UnsafeMutableRawPointer(mutating: list))
+            }
+        }
+        k.isGigE = isGigE
         caps = k
     }
 
@@ -395,6 +513,8 @@ public final class AravisCamera: CameraBackend {
             s.reverseY = (gtry { arv_camera_get_boolean(c, "ReverseY", $0) } ?? 0) != 0
         }
         if caps.hasBinningMode { s.binSum = (string("BinningHorizontalMode") ?? "").lowercased().hasPrefix("add") }
+        s.decimation = decimation
+        if caps.hasLUT { s.lutEnabled = (gtry { arv_camera_get_boolean(c, "LUTEnable", $0) } ?? 0) != 0 }
         return s
     }
 
@@ -402,6 +522,14 @@ public final class AravisCamera: CameraBackend {
 
     public func apply(_ s: CameraSettings) throws -> CameraSettings {
         let c = try c()
+        if let name = s.loadUserSet {
+            // A failure is reported as a warning and the request dropped, so the caller does not repeat it.
+            do { return try loadUserSet(name) } catch {
+                warnOnce("stored settings: \(error.localizedDescription)")
+                var back = current; back.loadUserSet = nil
+                return back
+            }
+        }
         // An idle triggered acquisition is only kept for the next exposure: close it so every setting can change.
         if acquiring, triggered, !exposing, pending == nil { teardown() }
         // These three cannot change while the sensor runs. Say so instead of dropping the change.
@@ -415,6 +543,13 @@ public final class AravisCamera: CameraBackend {
             if caps.hasBinningMode, s.binSum != current.binSum {
                 throw CameraError("Stop the exposure to change the binning mode.")
             }
+            if caps.maxDecimation > 1, s.decimation != decimation {
+                throw CameraError("Stop the exposure to change the decimation.")
+            }
+        }
+        if !acquiring, caps.maxDecimation > 1, s.decimation != decimation { setDecimation(min(max(1, s.decimation), caps.maxDecimation)) }
+        if caps.hasLUT, s.lutEnabled != current.lutEnabled {
+            try gcall("look-up table") { arv_camera_set_boolean(c, "LUTEnable", s.lutEnabled ? 1 : 0, $0) }
         }
         if !acquiring, s.pixelFormat != current.pixelFormat, caps.pixelFormats.contains(s.pixelFormat) {
             try gcall("pixel format") { arv_camera_set_pixel_format_from_string(c, s.pixelFormat, $0) }
@@ -456,6 +591,34 @@ public final class AravisCamera: CameraBackend {
         return current
     }
 
+    /// Loads one of the camera's stored settings, then reads everything back: the pixel format, region, binning
+    /// and limits can all change. Automatic exposure and gain, the trigger and the chunks are set again.
+    private func loadUserSet(_ name: String) throws -> CameraSettings {
+        let c = try c()
+        guard caps.userSets.contains(name) else { throw CameraError("the camera has no stored setting \(name)") }
+        if acquiring, !(triggered && !exposing && pending == nil) { throw CameraError("Stop the exposure to load stored settings.") }
+        teardown()
+        try gcall("stored settings") { arv_camera_set_string(c, "UserSetSelector", name, $0) }
+        try gcall("stored settings") { arv_camera_execute_command(c, "UserSetLoad", $0) }
+        if isFeature("ExposureAuto") { _ = gtry { arv_camera_set_exposure_time_auto(c, ARV_AUTO_OFF, $0) } }
+        if arv_camera_is_gain_available(c, nil) != 0, isFeature("GainAuto") { _ = gtry { arv_camera_set_gain_auto(c, ARV_AUTO_OFF, $0) } }
+        _ = gtry { arv_camera_set_frame_rate_enable(c, 0, $0) }
+        if isFeature("TriggerSelector") { _ = gtry { arv_camera_set_string(c, "TriggerSelector", "FrameStart", $0) } }
+        if isFeature("TriggerMode") { _ = gtry { arv_camera_set_string(c, "TriggerMode", "Off", $0) } }
+        setupChunks()
+        readCaps()
+        if arv_camera_is_binning_available(c, nil) != 0 { _ = gtry { arv_camera_set_binning(c, 1, 1, $0) } }
+        bin = 1
+        if caps.maxDecimation > 1 { setDecimation(1) } else { decimation = 1 }
+        var w: Int32 = 0, h: Int32 = 0
+        _ = gtry { arv_camera_get_sensor_size(c, &w, &h, $0) }
+        if w > 0, h > 0 { _ = gtry { arv_camera_set_region(c, 0, 0, w, h, $0) } }
+        region = Subframe(x: 0, y: 0, width: 0, height: 0)
+        needFlush = true
+        current = try readSettings()
+        return current
+    }
+
     /// Sets the exposure time (seconds) and returns the time the camera holds, in seconds. Works during
     /// acquisition.
     @discardableResult
@@ -494,10 +657,11 @@ public final class AravisCamera: CameraBackend {
             self.bin = bin
             region = Subframe(x: 0, y: 0, width: 0, height: 0)       // the sensor size in pixels changed
         }
+        let eff = bin * decimation                                   // the region is in binned, decimated pixels
         let want = subframe ?? Subframe(x: 0, y: 0, width: properties.width, height: properties.height)
-        let a = alignedSubframe(want, bin: bin, sensorWidth: properties.width, sensorHeight: properties.height, caps: caps)
+        let a = alignedSubframe(want, bin: eff, sensorWidth: properties.width, sensorHeight: properties.height, caps: caps)
         if a != region {
-            let bx = Int32(a.x / bin), by = Int32(a.y / bin), bw = Int32(a.width / bin), bh = Int32(a.height / bin)
+            let bx = Int32(a.x / eff), by = Int32(a.y / eff), bw = Int32(a.width / eff), bh = Int32(a.height / eff)
             do {
                 try gcall("region") { arv_camera_set_region(c, bx, by, bw, bh, $0) }
             } catch {
@@ -518,7 +682,54 @@ public final class AravisCamera: CameraBackend {
             throw CameraError("could not open a stream")
         }
         stream = s
+        if isGigE { tuneGigEStream(s, payload: Int(payload)) }
         for _ in 0..<buffers { arv_stream_push_buffer(s, arv_buffer_new(Int(payload), nil)) }
+    }
+
+    private func setProperty(_ obj: UnsafeMutableRawPointer, _ name: String, _ value: Int) {
+        let inst = obj.assumingMemoryBound(to: GTypeInstance.self)
+        let klass = UnsafeMutableRawPointer(inst.pointee.g_class).assumingMemoryBound(to: GObjectClass.self)
+        guard let spec = g_object_class_find_property(klass, name) else { return }
+        var v = GValue()
+        g_value_init(&v, spec.pointee.value_type)
+        defer { g_value_unset(&v) }
+        if g_type_fundamental(spec.pointee.value_type) == 12 << 2 { g_value_set_enum(&v, Int32(value)) } else { g_value_set_int(&v, Int32(value)) }
+        g_object_set_property(obj.assumingMemoryBound(to: GObject.self), name, &v)
+    }
+
+    /// GigE Vision stream: ask the camera to resend lost packets, and size the socket buffer to hold about two
+    /// frames at most 8 MiB (macOS caps a socket buffer near that; a larger request is refused).
+    private func tuneGigEStream(_ s: UnsafeMutablePointer<ArvStream>, payload: Int) {
+        let raw = UnsafeMutableRawPointer(s)
+        setProperty(raw, "packet-resend", Int(ARV_GV_STREAM_PACKET_RESEND_ALWAYS.rawValue))
+        setProperty(raw, "socket-buffer", Int(ARV_GV_STREAM_SOCKET_BUFFER_FIXED.rawValue))
+        setProperty(raw, "socket-buffer-size", min(max(2 * payload, 1 << 21), 8 << 20))
+        resentSeen = 0; missingSeen = 0; failuresSeen = 0
+        netWarnAt = Date.distantPast
+        statsAt = Date()
+    }
+
+    /// Reports lost and resent GigE packets, at most every 5 s and only when the counts grew.
+    private func checkStreamHealth(force: Bool = false) {
+        guard isGigE, let s = stream, force || Date().timeIntervalSince(statsAt) > 1 else { return }
+        statsAt = Date()
+        let st = streamCounts()
+        guard st.resent > resentSeen || st.missing > missingSeen || st.failed > failuresSeen,
+              Date().timeIntervalSince(netWarnAt) > 5 else { return }
+        _ = s
+        resentSeen = st.resent; missingSeen = st.missing; failuresSeen = st.failed
+        netWarnAt = Date()
+        warnOnce("GigE stream: \(st.resent) packets resent, \(st.missing) missing, \(st.failed) frames incomplete since it started. "
+                 + "Check the cable and switch, use jumbo frames (MTU 9000 on this Mac's adapter), or raise the inter-packet delay.")
+    }
+
+    /// Packet and frame counts of the open GigE stream: resent and missing packets, and incomplete frames.
+    func streamCounts() -> (resent: UInt64, missing: UInt64, failed: UInt64) {
+        guard isGigE, let s = stream else { return (0, 0, 0) }
+        var resent: UInt64 = 0, missing: UInt64 = 0, done: UInt64 = 0, failed: UInt64 = 0, under: UInt64 = 0
+        arv_gv_stream_get_statistics(OpaquePointer(s), &resent, &missing)
+        arv_stream_get_statistics(s, &done, &failed, &under)
+        return (resent, missing, failed)
     }
 
     private func startAcquisition(continuous: Bool) throws {
@@ -553,7 +764,7 @@ public final class AravisCamera: CameraBackend {
         let bin = min(max(1, b), caps.maxBin)
         if bin != self.bin { return true }
         let want = subframe ?? Subframe(x: 0, y: 0, width: properties.width, height: properties.height)
-        return alignedSubframe(want, bin: bin, sensorWidth: properties.width, sensorHeight: properties.height, caps: caps) != region
+        return alignedSubframe(want, bin: bin * decimation, sensorWidth: properties.width, sensorHeight: properties.height, caps: caps) != region
     }
 
     public func begin(exposure: Double, kind: FrameKind, bin: Int, subframe: Subframe?) throws {
@@ -599,6 +810,7 @@ public final class AravisCamera: CameraBackend {
     public func poll() -> ExposureProgress {
         guard acquiring, !live, let s = stream else { return ExposureProgress(phase: .idle) }
         if isCanceled { return ExposureProgress(phase: .idle) }
+        checkStreamHealth()
         if pending == nil, let b = arv_stream_try_pop_buffer(s) {
             if triggered {
                 // The camera says which settings it used. A frame that is incomplete, older than the trigger or
@@ -619,6 +831,7 @@ public final class AravisCamera: CameraBackend {
                 if ProcessInfo.processInfo.environment["ASTRO_DEBUG"] != nil, !ok {
                     FileHandle.standardError.write("dropped frame: status \(arv_buffer_get_status(b).rawValue), \(chunkValues(b)), want \(readBack)\n".data(using: .utf8)!)
                 }
+                if !complete { droppedFrames += 1 }
                 if ok {
                     pending = b; exposing = false
                     if retriggers > 0 { staleRisk = true }
@@ -676,6 +889,7 @@ public final class AravisCamera: CameraBackend {
 
     public func nextFrame(timeout: Double) throws -> Frame? {
         guard live, let s = stream else { throw CameraError("the live stream is not running") }
+        checkStreamHealth()
         // Wait in slices so that `cancel()` is honored within 50 ms.
         let until = Date().addingTimeInterval(max(timeout, 0.001))
         var popped: OpaquePointer?
@@ -723,20 +937,23 @@ public final class AravisCamera: CameraBackend {
         let src = raw.assumingMemoryBound(to: UInt8.self)
         var out = [UInt16](repeating: 0, count: n)
         var bits = 16
-        switch fmt {
+        var bayerName: String?
+        var layout = fmt
+        if let b = PFNC.bayer[fmt] { bayerName = b.pattern; layout = b.layout }
+        switch layout {
         case PFNC.mono8:
             guard size >= n else { throw CameraError("short frame") }
             bits = 8
             out.withUnsafeMutableBufferPointer { d in for i in 0..<n { d[i] = UInt16(src[i]) } }
         case PFNC.mono10, PFNC.mono12, PFNC.mono16:
             guard size >= 2 * n else { throw CameraError("short frame") }
-            bits = fmt == PFNC.mono10 ? 10 : fmt == PFNC.mono12 ? 12 : 16
+            bits = layout == PFNC.mono10 ? 10 : layout == PFNC.mono12 ? 12 : 16
             // The camera sends little-endian 16-bit words, as arm64 stores them.
             out.withUnsafeMutableBytes { d in _ = memcpy(d.baseAddress!, src, 2 * n) }
         case PFNC.mono12p, PFNC.mono12Packed:
             guard size >= n / 2 * 3 else { throw CameraError("short frame") }
             bits = 12
-            let low = fmt == PFNC.mono12p
+            let low = layout == PFNC.mono12p
             out.withUnsafeMutableBufferPointer { d in
                 for k in 0..<(n / 2) {
                     let b0 = UInt16(src[3 * k]), b1 = UInt16(src[3 * k + 1]), b2 = UInt16(src[3 * k + 2])
@@ -762,7 +979,10 @@ public final class AravisCamera: CameraBackend {
         default:
             throw CameraError(String(format: "the pixel format 0x%08X is not monochrome 8, 10, 12 or 16 bit", fmt))
         }
-        var f = Frame(pixels: out, width: w, height: h, x: region.x, y: region.y, binX: bin, binY: bin)
+        let eff = bin * decimation
+        var f = Frame(pixels: out, width: w, height: h, x: region.x, y: region.y, binX: eff, binY: eff)
+        f.decimation = decimation
+        if let p = bayerName, eff == 1 { f.bayerPattern = Self.shifted(p, x: region.x, y: region.y, mirrorX: current.reverseX && w % 2 == 0, mirrorY: current.reverseY && h % 2 == 0) }
         f.exposure = chunkValues(b).exposure ?? readBack       // the camera's own figure when it attaches one
         f.kind = .light
         f.bitDepth = bits
@@ -780,6 +1000,14 @@ public final class AravisCamera: CameraBackend {
 }
 
 extension AravisCamera {
+    /// The pattern seen at the top left of a frame: an odd offset or a mirror swaps the columns or the rows.
+    static func shifted(_ p: String, x: Int, y: Int, mirrorX: Bool, mirrorY: Bool) -> String {
+        var c = Array(p)
+        if (x % 2 == 1) != mirrorX { c.swapAt(0, 1); c.swapAt(2, 3) }
+        if (y % 2 == 1) != mirrorY { c.swapAt(0, 2); c.swapAt(1, 3) }
+        return String(c)
+    }
+
     public func chameleonCaps() -> ChameleonCaps { caps }
 
     public func capabilities() -> Capabilities {
@@ -797,6 +1025,32 @@ extension AravisCamera {
     public func setGain(_ gain: Int, offset: Int) throws { throw CameraError("no gain presets") }
     public func readoutSpeed() throws -> ReadoutSpeed? { nil }
     public func setReadoutSpeed(_ speed: ReadoutSpeed) throws { throw CameraError("no readout speed") }
-    public func advanced() -> AdvancedState { AdvancedState() }
-    public func set(_ setting: AdvancedSetting) throws { throw CameraError("not available on this camera") }
+    public func advanced() -> AdvancedState {
+        var a = AdvancedState()
+        guard isGigE, let c = cam else { return a }
+        let st = streamCounts()
+        a.gige = GigEState(packetSize: packetSize, packetDelayNs: Int(gtry { arv_camera_gv_get_packet_delay(c, $0) } ?? 0),
+                           address: properties.address, resent: st.resent, missing: st.missing, failed: st.failed)
+        return a
+    }
+    public func set(_ setting: AdvancedSetting) throws {
+        guard isGigE, let c = cam else { throw CameraError("not available on this camera") }
+        switch setting {
+        case .gigePacketSize(let size):
+            if acquiring { throw CameraError("Stop the exposure to change the packet size.") }
+            if size > 0 {
+                try gcall("packet size") { arv_camera_gv_set_packet_size(c, Int32(size), $0) }
+            } else {
+                try gcall("packet size") { arv_camera_gv_auto_packet_size(c, $0) }
+            }
+            Network.packetSize = size
+            packetSize = Int(gtry { arv_camera_gv_get_packet_size(c, $0) } ?? 0)
+            properties.linkSpeed = "GigE, \(packetSize) B packets"
+        case .gigePacketDelay(let ns):
+            try gcall("packet delay") { arv_camera_gv_set_packet_delay(c, Int64(max(0, ns)), $0) }
+            Network.packetDelayNs = ns
+        default:
+            throw CameraError("not available on this camera")
+        }
+    }
 }

@@ -10,8 +10,12 @@ import AstroCore
 //   astrocheck region S BIN [X Y W H]  one frame at a bin and subframe (unbinned pixels), with its size and origin
 //   astrocheck abort S          start an S-second exposure, abort it after 2 s, then take a short one to check recovery
 //   astrocheck cool T [SECONDS]  cool to T C for SECONDS (default 30), print temperature and power every 5 s, then switch the cooler off
+//   astrocheck net              list the cameras a network broadcast finds (GigE Vision), with the time it took
+//   astrocheck trigger S N      N software-triggered single exposures of S seconds, with the time of each
+//   astrocheck cancel           start a long exposure and a live stream, cancel each, and time how fast it returns
 //   astrocheck sim [FILE]       run the simulated camera, check the FITS round trip and star measurement
-// Set ASTRO_CAMERA=N to choose camera N from the list for every command.
+// Set ASTRO_CAMERA=N to choose camera N from the list for every command. Set ASTRO_NETWORK=1 to add GigE Vision
+// discovery to the scan, and ASTRO_IP=a.b.c.d to connect to a GigE Vision camera by address, without a scan.
 
 func run(_ cam: CameraBackend, seconds: Double, kind: FrameKind = .light, bin: Int = 1, subframe: Subframe? = nil) throws -> Frame {
     try cam.begin(exposure: seconds, kind: kind, bin: bin, subframe: subframe)
@@ -26,7 +30,12 @@ func run(_ cam: CameraBackend, seconds: Double, kind: FrameKind = .light, bin: I
 }
 
 func pick(_ n: Int? = nil) throws -> (DeviceInfo, CameraBackend) {
-    let devs = Devices.scan()
+    if let ip = ProcessInfo.processInfo.environment["ASTRO_IP"] {
+        guard let a = Network.parse(address: ip) else { throw CameraError("ASTRO_IP \(ip) is not an IPv4 address") }
+        let d = Network.device(address: a)
+        return (d, try Devices.open(d))
+    }
+    let devs = Devices.scan() + Network.devices()
     let i = n ?? Int(ProcessInfo.processInfo.environment["ASTRO_CAMERA"] ?? "") ?? 0
     guard devs.indices.contains(i) else { throw CameraError("no camera \(i): \(devs.count) found") }
     return (devs[i], try Devices.open(devs[i]))
@@ -38,13 +47,68 @@ func describe(_ f: Frame) {
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
+if ProcessInfo.processInfo.environment["ASTRO_NETWORK"] == "1" || args.first == "net" { Network.discoveryOverride = true }
 do {
     switch args.first {
     case nil:
         print("Atik SDK \(AtikSDK.version), Aravis \(Aravis.version), ZWO ASI SDK \(ZWOSDK.version), Moravian gxccd \(MoravianSDK.version)")
-        let devs = Devices.scan()
+        let devs = Devices.scan() + Network.devices()
         if devs.isEmpty { print("no cameras found") }
         for (i, d) in devs.enumerated() { print("  [\(i)] \(d.driver.rawValue)  \(d.name)  serial \(d.serial)") }
+    case "net":
+        let t0 = Date()
+        let found = Network.devices()
+        print(String(format: "network discovery %@: %d camera(s) in %.2f s", Network.discoveryEnabled ? "on" : "off", found.count, Date().timeIntervalSince(t0)))
+        for d in found { print("  \(d.name)  serial \(d.serial)  address \(d.address)  id \(d.deviceID)") }
+    case "scantime":
+        // The USB scan alone, with network discovery off; then while a network scan runs on another queue.
+        func usb() -> Double { let t = Date(); _ = Devices.scan(retry: false); return Date().timeIntervalSince(t) }
+        Network.discoveryOverride = false
+        _ = usb()
+        let off = (0..<3).map { _ in usb() }
+        Network.discoveryOverride = true
+        let g = DispatchGroup()
+        var netTime = 0.0, netCount = 0
+        g.enter()
+        DispatchQueue.global().async { let t = Date(); netCount = Network.devices().count; netTime = Date().timeIntervalSince(t); g.leave() }
+        Thread.sleep(forTimeInterval: 0.1)
+        let during = usb()
+        g.wait()
+        print(String(format: "USB scan, network off: %.3f %.3f %.3f s", off[0], off[1], off[2]))
+        print(String(format: "USB scan during a network scan: %.3f s; the network scan took %.3f s and found %d", during, netTime, netCount))
+    case "trigger":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let secs = args.count > 1 ? Double(args[1]) ?? 0.05 : 0.05
+        let n = args.count > 2 ? Int(args[2]) ?? 3 : 3
+        for _ in 0..<n {
+            let t0 = Date()
+            let f = try run(cam, seconds: secs)
+            describe(f)
+            print(String(format: "  exposure reported %.4f s, wall %.3f s, bayer %@", f.exposure, Date().timeIntervalSince(t0), f.bayerPattern ?? "none"))
+        }
+        for w in cam.takeWarnings() { print("warning: \(w)") }
+    case "cancel":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        try cam.begin(exposure: 5, kind: .light, bin: 1, subframe: nil)
+        Thread.sleep(forTimeInterval: 0.5)
+        var t0 = Date()
+        cam.cancel(); cam.abort()
+        print(String(format: "exposure canceled in %.3f s", Date().timeIntervalSince(t0)))
+        let f = try run(cam, seconds: 0.05)                    // the camera still works
+        describe(f)
+        if cam.supportsLive {
+            try cam.startLive(exposure: 0.05, bin: 1, subframe: nil)
+            var got = 0
+            while got < 3 { if try cam.nextFrame(timeout: 0.2) != nil { got += 1 } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { cam.cancel() }
+            t0 = Date()
+            var frames = 0
+            while Date().timeIntervalSince(t0) < 5, let f = try cam.nextFrame(timeout: 1) { frames += 1; _ = f }
+            print(String(format: "live stream canceled after %.3f s (%d frames)", Date().timeIntervalSince(t0), frames))
+            cam.stopLive()
+        }
     case "exptest":
         // Does the camera honor the exposure time? For each time: the time the camera reports, the wall time
         // from start to image ready, and the median, 99th percentile and maximum of the frame.
@@ -73,7 +137,11 @@ do {
         describe(f)
         var low = 0
         for v in f.pixels { low |= Int(v) & 0xF }
-        print("bit depth \(f.bitDepth); OR of the low four bits over all pixels: 0x\(String(low, radix: 16)); gain \(f.gainDB ?? -1) dB")
+        print("bit depth \(f.bitDepth); OR of the low four bits over all pixels: 0x\(String(low, radix: 16)); gain \(f.gainDB ?? -1) dB; Bayer pattern \(f.bayerPattern ?? "none")")
+        if let out = ProcessInfo.processInfo.environment["ASTRO_FITS"] {
+            try FITS.write(f, to: URL(fileURLWithPath: out), meta: FrameMeta())
+            print("wrote \(out)")
+        }
     case "longexp":
         // astrocheck longexp S...: exposures of seconds, with the frame-rate limit off; reports the time read back
         let (_, cam) = try pick()
@@ -121,6 +189,10 @@ do {
                 print("  region steps x \(k.xIncrement) y \(k.yIncrement) w \(k.widthIncrement) h \(k.heightIncrement); mirror \(k.hasReverse)  bin mode \(k.hasBinningMode)  temperature \(cam.deviceTemperature().map { String(format: "%.1f C", $0) } ?? "n/a")")
             }
             if let s = try cam.settings() { print("settings: \(s)") }
+            if let k = cam.capabilities().chameleon {
+                print("  black level unit '\(k.blackUnit)'  decimation up to \(k.maxDecimation)  LUT \(k.hasLUT)  stored settings \(k.userSets)  GigE \(k.isGigE)")
+            }
+            if let g = cam.advanced().gige { print("  GigE: \(g)") }
         } else if d.driver == .zwo {
             let caps = cam.capabilities()
             if let k = caps.zwo {

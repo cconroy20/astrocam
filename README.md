@@ -11,7 +11,7 @@ Open `Astrocam.dmg` and drag Astrocam to Applications. The app is for Apple Sili
 - Right-click (or Control-click) the app in the Finder, choose Open, then Open again in the dialog.
 - Or run `xattr -dr com.apple.quarantine /Applications/Astrocam.app` in Terminal and open the app as usual.
 
-The app asks for no permissions. It reaches the cameras through libusb, which needs none for a program that is not sandboxed. Only one program can hold a camera at a time, so quit SpinView or any other camera program before starting Astrocam. The app runs on macOS 14 and later (`LSMinimumSystemVersion` is 14.0). ZWO cameras are the exception: ZWO builds its library for macOS 15, so on macOS 14 the app starts, works with Atik and Chameleon cameras, and says that ZWO cameras need macOS 15.
+The app asks for no permissions unless network cameras are turned on (see GigE Vision notes). It reaches USB cameras through libusb, which needs none for a program that is not sandboxed. Only one program can hold a camera at a time, so quit SpinView or any other camera program before starting Astrocam. The app runs on macOS 14 and later (`LSMinimumSystemVersion` is 14.0). ZWO cameras are the exception: ZWO builds its library for macOS 15, so on macOS 14 the app starts, works with Atik and Chameleon cameras, and says that ZWO cameras need macOS 15.
 
 ## Building
 
@@ -124,6 +124,22 @@ The Moravian backend was written from the SDK header without a camera attached. 
 - The camera's gamma curve is off, which keeps the response linear.
 - The pixel size comes from the camera when it reports one and is 3.45 µm otherwise.
 
+## GigE Vision notes
+
+Astrocam runs GigE Vision cameras through Aravis, with the same code as the Chameleon. The first one is the Balluff (Matrix Vision) mvBlueCOUGAR-X, also sold as BVS CA-GX. It has been checked only against Aravis's fake GigE camera, not on hardware.
+
+Network discovery is off by default. The first broadcast makes macOS ask for Local Network access, and a user with USB cameras only should never see that prompt. Camera, Look for Network (GigE) Cameras turns the search on. Found cameras open in tabs like USB cameras. The network scan runs on its own queue, so a slow reply never delays the USB cameras. With the setting off, the app sends nothing on the network.
+
+Camera, Connect by IP Address (also in the + menu) opens a camera that discovery misses. It works with the setting off, since typing an address is an explicit act, and macOS may ask for Local Network access then. If the address is on a different subnet from every adapter of the Mac, the tab says so. Set a persistent IP on the camera in the same subnet as the Mac's adapter, or let both use link-local addresses (169.254.x.x).
+
+At connection the app negotiates the largest packet size the path carries. The camera's Link readout shows it. Jumbo frames (packets of 8000 bytes or more) need an MTU of 9000 on the Mac's adapter (System Settings, Network, the adapter, Details, Hardware) and on the switch. Packet resend is always on, and the socket buffer is sized to hold about two frames, up to 8 MiB. The "All camera options" panel shows the packet size, an inter-packet delay (raise it if packets are lost) and the counts of resent and missing packets. A rise in those counts also appears in the log.
+
+If the macOS firewall is on, allow incoming connections for Astrocam (System Settings, Network, Firewall), since the camera sends its frames to a UDP port of the app. Only one program can control a camera at a time, so quit eBUS Player or wxPropView first.
+
+Cameras are monochrome or color. A color camera lists its raw Bayer formats after the monochrome ones. Astrocam keeps the raw counts and writes the BAYERPAT card. Other features appear only when the camera reports them: stored settings (user sets), decimation, the look-up table, the black level in the camera's own unit, and the sensor temperature. The pixel size is not a GenICam feature. For cameras other than the Chameleon it is 0 (unknown) unless the camera reports it, and the FITS header then leaves out the pixel size and scale.
+
+Checks without a camera use Aravis's fake camera, `arv-fake-gv-camera-0.8 -i 127.0.0.1`, with `ASTRO_IP=127.0.0.1 astrocheck expose 0.05` and the `net`, `trigger`, `cancel` and `scantime` commands.
+
 ## Files
 
 File names combine the prefix, the object (the frame type for a dark, bias or flat, for example `Dark_30s_20261230T034512.120.fits`), the exposure and the UTC start time, for example `M42_30s_20261229T034512.120.fits`. With "A folder for each night" on, the files go in a subfolder named for the local date of the evening the night began, so a night that runs past midnight stays in one folder. The default folder is `~/Documents/Astrocam`.
@@ -136,7 +152,7 @@ The FITS files hold raw 16-bit unsigned data (BITPIX 16, BZERO 32768; background
 - `Sources/CASI`: the ZWO ASI C header, as a Swift module
 - `Sources/CMoravian`: the gxccd header and the `dlopen` shim for Moravian cameras
 - `Sources/CAravis`: the Aravis header and module map (flags come from pkg-config)
-- `Sources/AstroCore`: the camera layer (`Camera.swift` types and protocol, `Aravis.swift`, `ZWO.swift`, `Moravian.swift`, `Advanced.swift` for the Atik SDK camera, `Simulated.swift`, `Devices.swift`), FITS reading and writing, statistics, star measurement and display rendering
+- `Sources/AstroCore`: the camera layer (`Camera.swift` types and protocol, `Aravis.swift`, `GigE.swift` (network discovery and connection by address), `ZWO.swift`, `Moravian.swift`, `Advanced.swift` for the Atik SDK camera, `Simulated.swift`, `Devices.swift`), FITS reading and writing, statistics, star measurement and display rendering
 - `Sources/Astrocam`: the SwiftUI app (`Sessions.swift` holds the tabs and the scan, `Model.swift` is the state of one tab)
 - `Sources/astrocheck`: the command-line smoke test
 - `Vendor/lib`: Atik's arm64 library (from INDI's indi-3rdparty/libatik, SDK 2025.11.11), ZWO's (indi-3rdparty/libasi, SDK 1.41), Moravian's (indi-3rdparty/libmicam, gxccd 0.11.3) and libusb, with @rpath install names
@@ -151,7 +167,7 @@ For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` dr
 - The ZWO path was run with one camera. Two ZWO cameras, and hot-plugging one while another is open, were not tried. The SDK's camera index can change when the list changes, which the app handles by matching serial numbers when it opens a camera.
 - The Moravian backend has not run on a camera. See `HARDWARE_TESTS.md`.
 - The Atik camera was run open to room light, which saturates the whole sensor. A frame of a real scene through the Atik has not been checked in this app.
-- The Chameleon's hardware triggers (Atik and ZWO triggers are supported), user sets and color formats are not supported. Only the monochrome formats are converted.
+- Hardware triggers work on the Atik, ZWO and Moravian cameras, not yet on Aravis cameras (Chameleon and GigE Vision). Color cameras give raw Bayer data, with no debayering in the app. User sets load but are not saved. GigE Vision cameras were run only against Aravis's fake camera.
 - Background removal treats 65535 as saturated, so on 8-bit and 12-bit frames it does not keep saturated pixels at full scale.
 - The app is not signed, so the first launch needs the steps under Install for collaborators.
 - The app has not been run on macOS 14 or 15. The minimum versions in the binaries say it should run on 14, and ZWO cameras should need 15 at most.

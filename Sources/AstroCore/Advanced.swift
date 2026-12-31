@@ -96,6 +96,14 @@ public struct AdvancedState: Sendable {
     public var darkMode: Bool?
     public var zwo: ZWOState?
     public var moravian: MoravianState?
+    public var gige: GigEState?
+}
+
+/// A GigE Vision camera's stream: the packet size and delay in use, and what the stream has lost since it started.
+public struct GigEState: Sendable {
+    public var packetSize = 0, packetDelayNs = 0
+    public var address = ""
+    public var resent: UInt64 = 0, missing: UInt64 = 0, failed: UInt64 = 0
 }
 
 public enum AdvancedSetting: Sendable {
@@ -115,6 +123,9 @@ public enum AdvancedSetting: Sendable {
     /// Any other writable control in the SDK's table, by control type and value.
     case zwoControl(Int, Int)
     case moravian(MoravianSetting)
+    // GigE Vision cameras
+    case gigePacketSize(Int)                    // bytes; 0 negotiates the largest the path carries
+    case gigePacketDelay(Int)                   // inter-packet delay, nanoseconds
 }
 
 extension AtikSDKCamera {

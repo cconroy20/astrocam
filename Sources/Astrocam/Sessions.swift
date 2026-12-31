@@ -22,6 +22,10 @@ final class Sessions: ObservableObject {
     private static let lastKey = "lastCamera"
 
     private var scanning = false
+    private var scanningNet = false
+    private var lastNetScan = Date.distantPast
+    /// Whether the app looks for GigE Vision cameras on the network. Off until the user turns it on.
+    @Published private(set) var networkEnabled = Network.discoveryEnabled
     private var shuttingDown = false
     private var lastScan = Date.distantPast
     private let scanGroup = DispatchGroup()               // enters while a scan runs on scanQueue
@@ -36,6 +40,7 @@ final class Sessions: ObservableObject {
     private var tabSubs: [UUID: AnyCancellable] = [:]
     private var firstScan = true
     private let scanQueue = DispatchQueue(label: "astro.scan", qos: .utility)
+    private let netQueue = DispatchQueue(label: "astro.scan.network", qos: .utility)   // apart from the USB scan, which a slow broadcast never holds up
 
     // MARK: - Scan
 
@@ -43,18 +48,100 @@ final class Sessions: ObservableObject {
     /// connecting or exposing, so a scan never disturbs it.
     func start() {
         scan()
+        scanNetwork()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.scan() }
+            Task { @MainActor in self?.scan(); self?.scanNetwork() }
         }
     }
 
-    func rescanNow() { scan(force: true) }
+    func rescanNow() { scan(force: true); scanNetwork(force: true) }
+
+    // MARK: - Network cameras
+
+    /// Turns the broadcast search for GigE Vision cameras on or off. The first broadcast makes macOS ask for Local
+    /// Network access, so nothing is sent until this is on.
+    func setNetwork(_ on: Bool) {
+        Network.discoveryEnabled = on
+        networkEnabled = on
+        if on { scanNetwork(force: true) } else { seen = seen.filter { !$0.network } }
+    }
+
+    private func scanNetwork(force: Bool = false) {
+        guard networkEnabled, !scanningNet, !shuttingDown else { return }
+        if !force, Date().timeIntervalSince(lastNetScan) < Self.quietInterval - 0.5 { return }
+        scanningNet = true
+        lastNetScan = Date()
+        scanGroup.enter()
+        netQueue.async {
+            let found = Network.devices()
+            self.scanGroup.leave()
+            Task { @MainActor in
+                guard !self.shuttingDown else { return }
+                self.scanningNet = false
+                guard self.networkEnabled else { return }
+                self.seen = self.seen.filter { !$0.network } + found
+                self.open(found)
+            }
+        }
+    }
+
+    /// Asks for a camera's IPv4 address and opens it, for a camera that discovery misses (another subnet, a
+    /// firewall, a network that drops broadcasts). Asking is the user's act, so it works with discovery off.
+    func promptForAddress() {
+        let alert = NSAlert()
+        alert.messageText = "Connect to a GigE Vision camera by IP address"
+        alert.informativeText = "Enter the camera's IPv4 address. It must be on a subnet of one of this Mac's network adapters."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = Network.addresses.first ?? ""
+        field.placeholderString = "192.168.1.20"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let a = Network.parse(address: field.stringValue) else {
+            let bad = NSAlert()
+            bad.messageText = "That is not an IPv4 address."
+            bad.informativeText = "Use four numbers from 0 to 255 separated by dots, such as 192.168.1.20."
+            bad.runModal()
+            return
+        }
+        connect(address: a)
+    }
+
+    func connect(address: String) {
+        Network.remember(address: address)
+        let d = Network.device(address: address)
+        if let tab = tabs.first(where: { $0.device?.network == true && $0.device?.address == address }) {
+            if tab.lost, !tab.busy { tab.connect(with: d) }
+            activate(tab)
+        } else {
+            activate(openTab(d))
+        }
+    }
+
+    /// Opens a tab for each network camera that has none, matching on address so that a camera typed in by address
+    /// and later found by discovery keeps one tab.
+    private func open(_ found: [DeviceInfo]) {
+        var opened: [CameraModel] = []
+        for d in found {
+            if let tab = tabs.first(where: { $0.device?.id == d.id || ($0.device?.network == true && $0.device?.address == d.address) }) {
+                if tab.lost, !tab.busy { tab.connect(with: d) }
+                continue
+            }
+            guard !closedByUser.contains(d.id), autoOpened < Self.autoOpenLimit else { continue }
+            autoOpened += 1
+            opened.append(openTab(d))
+        }
+        if !opened.isEmpty, let last = UserDefaults.standard.string(forKey: Self.lastKey),
+           let m = opened.first(where: { $0.device?.id == last }) { activate(m) }
+    }
 
     private func scan(force: Bool = false) {
         guard !scanning, !shuttingDown else { return }
         // With every camera present there is nothing to look for, and each scan touches the libraries' global
         // state, so it runs less often. A missing camera (or a new tab to fill) keeps the 2 s pace for hot-plug.
-        let allPresent = !firstScan && tabs.allSatisfy { t in t.device == nil || (!t.lost && seen.contains { $0.id == t.device?.id }) }
+        let allPresent = !firstScan && tabs.allSatisfy { t in t.device == nil || t.device?.network == true || (!t.lost && seen.contains { $0.id == t.device?.id }) }
         if !force, allPresent, Date().timeIntervalSince(lastScan) < Self.quietInterval - 0.5 { return }
         // A driver is not asked while one of its cameras is connecting, exposing or streaming.
         var skip = Set<CameraDriver>()
@@ -77,7 +164,7 @@ final class Sessions: ObservableObject {
 
     private func apply(_ found: [DeviceInfo], skipped: Set<CameraDriver>) {
         // A driver that was not asked keeps what it had.
-        let list = found + seen.filter { skipped.contains($0.driver) }
+        let list = found + seen.filter { $0.network || skipped.contains($0.driver) }
         seen = list
         let ids = Set(list.map(\.id))
         closedByUser = closedByUser.filter { ids.contains($0) }       // unplugged: forget, so a replug opens a tab again

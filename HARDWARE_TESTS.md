@@ -86,3 +86,16 @@ The backend has never run on a camera. Start with `astrocheck info` and read the
 - Stop in the middle of a long exposure (`gxccd_abort_exposure` with no download), then a new exposure: the old frame does not come back.
 - Unplug during an exposure and during a loop. The tab shows a hollow dot and reconnects at replug.
 - A scan with the camera open and a loop running does not disturb the loop (the app skips the driver while a camera exposes).
+
+## mvBlueCOUGAR-X (GigE Vision)
+
+Not yet run on the camera. The code was checked against Aravis's fake GigE camera only.
+
+- With the network setting off, no Local Network prompt appears at launch. Turn it on: the prompt appears once, and the camera's tab opens.
+- Connect by IP address with the setting off. Try an address on another subnet: the tab explains the subnet mismatch.
+- `astrocheck info` with `ASTRO_NETWORK=1`: the packet size, the pixel formats (Mono8, Mono10, Mono12, Mono12Packed, Mono16), the black level unit, the stored settings and the temperature. Compare with wxPropView.
+- Packet size with a standard MTU and with MTU 9000. Run `astrocheck live 0.01 300` on each and watch the resent and missing counts and the frame rate.
+- A single exposure, the software-triggered exposure at 1 ms, 100 ms and 5 s, and a 5 s exposure canceled at 1 s. The frame's exposure time matches the request.
+- Do the chunk values (ExposureTime, Gain) match the read-back values? `ASTRO_DEBUG=1` prints dropped frames, and a "trusting the frames" warning means they do not.
+- The unit and range of the gain and the black level, the pixel size (the sensor's datasheet value goes in `Aravis.swift` if the camera reports none), and whether binning needs equal x and y.
+- Pull the Ethernet cable during a loop: the tab shows a hollow dot within a few seconds, and reconnects when the cable is back.

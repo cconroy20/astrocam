@@ -606,12 +606,13 @@ struct ChameleonGainPanel: View {
             if let lo = caps.blackMin, let hi = caps.blackMax, let b = model.cham.blackLevel {
                 HStack(spacing: 6) {
                     Text("Black").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
-                    NumberField(title: "%", value: Binding(get: { b }, set: { v in model.setChameleon { $0.blackLevel = min(max(v, lo), hi) } }),
+                    NumberField(title: caps.blackUnit, value: Binding(get: { b }, set: { v in model.setChameleon { $0.blackLevel = min(max(v, lo), hi) } }),
                                 width: 60, format: .number.precision(.fractionLength(0...2)).grouping(.never), live: false)
-                    Text("%").foregroundStyle(.secondary)
+                    Text(caps.blackUnit).foregroundStyle(.secondary)
                     Text(String(format: "%.0f–%.1f", lo, hi)).foregroundStyle(.tertiary)
                 }.font(.system(size: 13.5))
-                .help("The offset the camera adds before conversion, in percent of full scale")
+                .help(caps.blackUnit == "%" ? "The offset the camera adds before conversion, in percent of full scale"
+                                            : "The offset the camera adds before conversion, in the camera's own units")
             }
         }
     }
@@ -630,7 +631,7 @@ struct ChameleonOptionsPanel: View {
         return p.isEmpty ? nil : p.joined(separator: " · ")
     }
     var body: some View {
-        Panel("All camera options", collapsed: true, summary: summary) {
+        Panel("All camera options", collapsed: true, summary: summary, onExpand: { if caps.isGigE { model.refreshAdvanced() } }) {
             Picker("Pixel format", selection: Binding(get: { model.cham.pixelFormat }, set: { v in model.setChameleon { $0.pixelFormat = v } })) {
                 ForEach(caps.pixelFormats, id: \.self) { Text(Self.label($0)).tag($0) }
             }
@@ -658,6 +659,26 @@ struct ChameleonOptionsPanel: View {
                 .font(.system(size: 13.5)).disabled(model.running)
                 .help(model.help("Flip the image in the camera, before it is sent", changing: "mirroring"))
             }
+            if caps.maxDecimation > 1 {
+                Picker("Decimation", selection: Binding(get: { model.cham.decimation }, set: { v in model.setChameleon { $0.decimation = v } })) {
+                    ForEach(1...caps.maxDecimation, id: \.self) { Text($0 == 1 ? "None" : "Every \($0) pixels").tag($0) }
+                }
+                .font(.system(size: 13.5)).disabled(model.running)
+                .help("Keep every n-th pixel in x and y. The frame header counts it with the binning.")
+            }
+            if caps.hasLUT {
+                Toggle("Look-up table", isOn: Binding(get: { model.cham.lutEnabled }, set: { v in model.setChameleon { $0.lutEnabled = v } }))
+                    .font(.system(size: 13.5))
+                    .help("The camera's own look-up table remaps the counts. Off keeps them linear.")
+            }
+            if !caps.userSets.isEmpty {
+                Menu("Load stored settings") {
+                    ForEach(caps.userSets, id: \.self) { n in Button(n) { model.setChameleon { $0.loadUserSet = n } } }
+                }
+                .font(.system(size: 13.5)).disabled(model.running)
+                .help("Load one of the camera's stored settings. Gain, pixel format, binning and the region come back as the camera holds them.")
+            }
+            if caps.isGigE, let g = model.advanced?.gige { GigEOptions(model: model, state: g) }
         }
     }
 
@@ -859,5 +880,30 @@ struct ZWOControlRows: View {
                 }
             }
         }
+    }
+}
+
+/// A GigE Vision camera's stream: packet size and delay, and the packets the stream has lost.
+struct GigEOptions: View {
+    @ObservedObject var model: CameraModel
+    let state: GigEState
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Packet size").foregroundStyle(.secondary)
+                IntField(title: "B", value: Binding(get: { state.packetSize }, set: { v in model.setAdvanced(.gigePacketSize(max(0, v)), v > 0 ? "Packet size \(v) B" : "Packet size negotiated") }), width: 60, live: false)
+                Text("B  (0 = negotiate)").foregroundStyle(.tertiary)
+            }
+            .help("Bytes per network packet. Auto negotiation finds the largest the path carries: 8000 or more needs jumbo frames (MTU 9000) on this Mac's adapter and the switch.")
+            HStack(spacing: 6) {
+                Text("Packet delay").foregroundStyle(.secondary)
+                IntField(title: "ns", value: Binding(get: { state.packetDelayNs }, set: { v in model.setAdvanced(.gigePacketDelay(max(0, v)), "Packet delay \(v) ns") }), width: 60, live: false)
+                Text("ns").foregroundStyle(.tertiary)
+            }
+            .help("Pause between packets. Raise it when packets are lost on a slow adapter or a shared switch.")
+            Text("\(state.address)   \(state.resent) resent, \(state.missing) missing packets")
+                .font(.system(size: 12)).foregroundStyle(.tertiary)
+        }
+        .font(.system(size: 13.5))
     }
 }
