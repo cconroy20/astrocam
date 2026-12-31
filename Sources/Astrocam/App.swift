@@ -143,7 +143,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if env["ASTRO_SUBFRAME"] != nil { m.useBoxAsSubframe() }
                 if env["ASTRO_SUBFRAME"] == "2" { m.expose() }
                 if let e = env["ASTRO_ERROR"] { m.injectError(e) }
+                // ASTRO_TRIGGER=manual|external[,level[,low]] sets the trigger and starts an exposure that waits for it.
+                if let t = env["ASTRO_TRIGGER"]?.split(separator: ",").map(String.init), let src = t.first.flatMap(TriggerSource.init) {
+                    m.trigger = TriggerSetup(source: src, type: t.contains("level") ? .level : .edge, polarity: t.contains("low") ? .low : .high)
+                    m.expose()
+                }
                 if let st = env["ASTRO_STRETCH"], let s = Stretch(rawValue: st) { m.stretch = s }
+            }
+        }
+        // ASTRO_WINDOW=WxH makes the window that tall and wide, so a snapshot shows the whole control column.
+        if let wh = env["ASTRO_WINDOW"]?.split(separator: "x").compactMap({ Double($0) }), wh.count == 2 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                MainActor.assumeIsolated {
+                    guard let w = NSApp.windows.first(where: { $0.isVisible }) else { return }
+                    w.setFrame(NSRect(x: w.frame.minX, y: w.frame.maxY - wh[1], width: wh[0], height: wh[1]), display: true)
+                }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) {

@@ -95,6 +95,17 @@ public final class SimulatedCamera: CameraBackend {
     var speed = ReadoutSpeed.powerSave
     var simPreview = false, simHotPixels = false
     var simOptions: [UInt16: Int] = [:]
+    /// ASTRO_SIM_ZWO=1 makes the simulator report a ZWO camera's controls (fan, hub, generic list, full trigger modes);
+    /// otherwise it reports an Atik's (GPIO, one external trigger).
+    let simZWO = ProcessInfo.processInfo.environment["ASTRO_SIM_ZWO"] != nil
+    var simBits = 16
+    var simTrigger = TriggerSetup()
+    var simGpio = GpioState(lines: 4, direction: 0, values: 0)
+    var simZWOState = ZWOState()
+    var simControls: [Int: Int] = [:]
+    private var armedAt: Date?, fired = false, triggerText: String?
+    /// ASTRO_SIM_TRIGGER=seconds: an external trigger arrives this long after the camera is armed. Unset, it never does.
+    private let autoTrigger = Double(ProcessInfo.processInfo.environment["ASTRO_SIM_TRIGGER"] ?? "")
     public var scene = SimScene()
     private var started: Date?, length = 0.0, kind = FrameKind.light, bin = 1, sub: Subframe?
     private var aborted = false
@@ -182,12 +193,38 @@ public final class SimulatedCamera: CameraBackend {
 
     public func begin(exposure: Double, kind: FrameKind, bin: Int, subframe: Subframe?) throws {
         canceled.clear()
-        started = Date(); length = exposure; self.kind = kind; self.bin = bin; sub = subframe; aborted = false
+        length = exposure; self.kind = kind; self.bin = bin; sub = subframe; aborted = false
+        fired = false
+        if simTrigger.source == .software { started = Date(); armedAt = nil; triggerText = nil }
+        else { started = nil; armedAt = Date(); triggerText = simTrigger.summary }
     }
+
+    public func setTrigger(_ t: TriggerSetup) throws { simTrigger = t }
+
+    public func sendSoftTrigger() throws {
+        guard simTrigger.source == .manual, armedAt != nil, !fired else { throw CameraError("the camera is not waiting for a button trigger") }
+        fire()
+    }
+
+    private func fire() { fired = true; started = Date() }
+
+    public func setBitDepth(_ bits: Int) throws { simBits = bits }
+    public func setTriggerOutput(_ o: TriggerOutput) throws {}
+    public func gpioState() throws -> GpioState? { simZWO ? nil : simGpio }
+    public func setGpioDirection(_ mask: Int) throws { simGpio.direction = mask }
+    public func setGpioValues(_ mask: Int) throws { simGpio.values = mask & simGpio.direction }
 
     private var readout: Double { speed == .fast ? 0.4 : 1.1 }
 
     public func poll() -> ExposureProgress {
+        if armedAt != nil, !fired, !aborted {
+            if simTrigger.source == .external, let a = autoTrigger, Date().timeIntervalSince(armedAt!) >= a { fire() }
+            else { return ExposureProgress(phase: .waiting, awaitingTrigger: true) }
+        }
+        if armedAt != nil, !fired, !aborted {
+            if simTrigger.source == .external, let a = autoTrigger, Date().timeIntervalSince(armedAt!) >= a { fire() }
+            else { return ExposureProgress(phase: .waiting, awaitingTrigger: true) }
+        }
         guard let s = started, !aborted else { return ExposureProgress(ready: false, phase: .idle) }
         let t = Date().timeIntervalSince(s)
         if t < length { return ExposureProgress(phase: .exposing, remaining: length - t) }
@@ -195,7 +232,7 @@ public final class SimulatedCamera: CameraBackend {
         return ExposureProgress(ready: true, phase: .idle)
     }
 
-    public func abort() { aborted = true; started = nil }
+    public func abort() { aborted = true; started = nil; armedAt = nil }
 
     // MARK: - Drawing, in electrons on the full-resolution readout region
 
@@ -547,6 +584,14 @@ public final class SimulatedCamera: CameraBackend {
         f.kind = kind
         f.camera = properties
         f.setpoint = target
+        f.trigger = triggerText
+        if simBits == 8 {
+            var g = Frame(pixels: f.pixels.map { $0 >> 8 }, width: f.width, height: f.height, x: f.x, y: f.y, binX: f.binX, binY: f.binY)
+            g.exposure = f.exposure; g.kind = f.kind; g.camera = f.camera; g.setpoint = f.setpoint; g.trigger = f.trigger
+            g.bitDepth = 8; g.pixelFormat = "8-bit"
+            f = g
+        }
+        armedAt = nil
         return f
     }
 }

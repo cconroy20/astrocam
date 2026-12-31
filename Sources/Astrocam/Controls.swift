@@ -269,6 +269,7 @@ struct ExposurePanel: View {
                 Text("s").font(.system(size: 13.5)).foregroundStyle(.secondary)
             }
             .help("Number of frames for Expose, and the wait between the end of one frame and the start of the next")
+            TriggerRows(model: model)
             HStack {
                 Button(model.count > 1 ? "Expose \(model.count)" : "Expose") { model.expose() }
                     .buttonStyle(ChipStyle(active: true))
@@ -292,6 +293,23 @@ struct ExposureProgressView: View {
         if model.liveActive {
             // A free-running stream has no exposure to count down: one line says it is running.
             Text(liveText).font(.system(size: 12.5).monospacedDigit()).foregroundStyle(.secondary)
+        } else if model.progress.awaitingTrigger {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for trigger").font(.system(size: 13.5, weight: .medium)).foregroundStyle(Theme.accent)
+                    Spacer()
+                    if model.trigger.source == .manual {
+                        Button("Trigger Now") { model.fireTrigger() }.buttonStyle(ChipStyle(active: true))
+                            .help("Send the software trigger that starts the exposure")
+                    }
+                }
+                Text((model.trigger.source == .manual ? "Press Trigger Now" : "The camera starts on the signal (\(model.trigger.summary))")
+                     + ". Stop cancels the wait"
+                     + (model.looping ? "" : model.sequenceTotal > 1 ? ", frame \(min(model.sequenceDone + 1, model.sequenceTotal)) of \(model.sequenceTotal)." : ".")
+                     + (model.looping ? ", frame \(model.sequenceDone + 1), looping." : ""))
+                    .font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         } else {
             let p = model.progress
             let total = model.effectiveExposure
@@ -511,6 +529,8 @@ struct OptionsPanel: View {
                     Slider(value: Binding(get: { Double(w) }, set: { model.setAdvanced(.windowHeater(Int($0)), "Window heater \(Int($0))") }), in: 0...255, step: 1)
                 }
             }
+            BitDepthRow(model: model)
+            GpioRows(model: model)
             Text("Option table").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary).padding(.top, 2)
                 .help("The camera-specific options the camera answers to, by ID")
             ForEach(a.options) { o in
@@ -663,6 +683,7 @@ struct ZWOOptionsPanel: View {
         if caps.hasBandwidth { parts.append("USB \(z.bandwidth)%") }
         if caps.hasHighSpeed { parts.append(z.highSpeed ? "high-speed" : "normal speed") }
         if caps.hasHardwareBin { parts.append(z.hardwareBin ? "hardware bin" : "avg bin") }
+        if model.bitDepth == 8 { parts.append("8-bit") }
         if caps.hasFlip, z.flip != 0 { parts.append("flip \(Self.flips[min(z.flip, 3)])") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -692,6 +713,147 @@ struct ZWOOptionsPanel: View {
                 Toggle("Anti-dew heater", isOn: Binding(get: { z.antiDew }, set: { model.setAdvanced(.zwoAntiDew($0), "Anti-dew heater \($0 ? "on" : "off")") }))
                     .font(.system(size: 13.5)).disabled(!caps.hasAntiDew)
                     .help(caps.hasAntiDew ? "Warm the window to keep dew off" : Self.unsupported)
+                BitDepthRow(model: model)
+                ZWOControlRows(model: model, caps: caps)
+                TriggerOutputRows(model: model)
+            }
+        }
+    }
+}
+
+
+/// What starts each exposure: Software, a button, or an external signal with the edge or level and polarity the
+/// camera reports. A camera with no trigger input shows nothing.
+struct TriggerRows: View {
+    @ObservedObject var model: CameraModel
+    var body: some View {
+        if let c = model.caps?.trigger, c.sources.count > 1 {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("Trigger").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Segmented(selection: $model.trigger.source, options: c.sources.map { ($0, $0.label) }).disabled(model.running)
+                }
+                .help(model.help("What starts an exposure. Software starts it at once. Button arms the camera and waits for Trigger Now. External arms it and waits for a signal at the camera's trigger input. Stop cancels the wait.", changing: "the trigger"))
+                if model.trigger.source == .external, !c.modes.isEmpty {
+                    if c.types.count > 1 {
+                        HStack(spacing: 6) {
+                            Text("Start on").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                            Segmented(selection: Binding(get: { model.trigger.type }, set: { model.trigger = c.clamped(TriggerSetup(source: .external, type: $0, polarity: model.trigger.polarity)) }),
+                                      options: c.types.map { ($0, $0.label) }).disabled(model.running)
+                        }
+                        .help(model.help("An edge starts the exposure, which then runs for the exposure time. A level starts it when the signal goes active and ends it when the signal goes inactive.", changing: "the trigger"))
+                    }
+                    let pols = c.polarities(for: model.trigger.type)
+                    if pols.count > 1 {
+                        HStack(spacing: 6) {
+                            Text("Signal").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                            Segmented(selection: $model.trigger.polarity, options: pols.map { ($0, $0.label(model.trigger.type)) }).disabled(model.running)
+                        }
+                        .help(model.help("The direction of the signal that counts: a rising or falling edge, or a high or low level.", changing: "the trigger"))
+                    }
+                }
+                if model.trigger.source != .software {
+                    Text(model.trigger.type == .level && model.trigger.source == .external
+                         ? "Each frame waits for the signal, which sets the exposure length."
+                         : "Each frame waits for the trigger, then exposes for the time set.")
+                        .font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+/// 8-bit or 16-bit frames, for cameras that offer both.
+struct BitDepthRow: View {
+    @ObservedObject var model: CameraModel
+    var body: some View {
+        if let c = model.caps, c.bitDepths.count > 1 {
+            HStack(spacing: 6) {
+                Text("Pixel depth").foregroundStyle(.secondary)
+                Segmented(selection: Binding(get: { model.bitDepth }, set: { model.setBitDepth($0) }),
+                          options: c.bitDepths.sorted(by: >).map { ($0, "\($0)-bit") }).disabled(model.running)
+            }
+            .font(.system(size: 13.5))
+            .help(model.help("8-bit frames are smaller and faster to send and read, and run from 0 to 255 counts. The FITS file is still 16-bit integer data and BITDEPTH says 8.", changing: "the pixel depth"))
+        }
+    }
+}
+
+/// The camera's general-purpose I/O lines: direction and level of each.
+struct GpioRows: View {
+    @ObservedObject var model: CameraModel
+    var body: some View {
+        if let g = model.gpio, g.lines > 0 {
+            Text("GPIO").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary).padding(.top, 2)
+                .help("The camera's input/output lines, numbered from 0. An output line drives the level you set; an input line shows the level on the pin. The app sets no line until you do. Check the direction with a meter before wiring a device to the line.")
+            ForEach(0..<g.lines, id: \.self) { n in
+                let out = g.direction & (1 << n) != 0, high = g.values & (1 << n) != 0
+                HStack(spacing: 8) {
+                    Text("Line \(n)").font(.system(size: 13.5)).frame(width: 46, alignment: .leading)
+                    Segmented(selection: Binding(get: { out }, set: { model.setGpio(direction: $0 ? g.direction | (1 << n) : g.direction & ~(1 << n)) }),
+                              options: [(false, "In"), (true, "Out")]).disabled(model.running)
+                    if out {
+                        Toggle("High", isOn: Binding(get: { high }, set: { model.setGpio(values: $0 ? g.values | (1 << n) : g.values & ~(1 << n)) }))
+                            .font(.system(size: 13.5)).disabled(model.running)
+                    } else {
+                        Text(high ? "reads high" : "reads low").font(.system(size: 13)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The trigger output pins of a camera with a trigger port.
+struct TriggerOutputRows: View {
+    @ObservedObject var model: CameraModel
+    var body: some View {
+        if model.caps?.trigger?.output == true {
+            Text("Trigger output").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary).padding(.top, 2)
+                .help("A pulse on pin A or B of the camera's trigger port, fired after each trigger input. A duration of 0 switches the pin off.")
+            HStack(spacing: 6) {
+                Text("Pin").foregroundStyle(.secondary)
+                Segmented(selection: $model.triggerOutput.pin, options: TriggerOutput.Pin.allCases.map { ($0, $0.label) })
+                Segmented(selection: $model.triggerOutput.activeHigh, options: [(true, "High"), (false, "Low")])
+            }.font(.system(size: 13.5)).help("The pin and the level it puts out while the pulse is active")
+            HStack(spacing: 6) {
+                Text("Delay").foregroundStyle(.secondary)
+                IntField(title: "µs", value: $model.triggerOutput.delay, width: 78, live: false)
+                Text("Length").foregroundStyle(.secondary)
+                IntField(title: "µs", value: $model.triggerOutput.duration, width: 78, live: false)
+                Text("µs").foregroundStyle(.tertiary)
+            }.font(.system(size: 13.5)).help("Microseconds from the trigger input to the pulse, and the pulse length, each up to 2 000 000 000. Press Return to set a value, then Set.")
+            Button("Set") { model.applyTriggerOutput() }.buttonStyle(ChipStyle()).help("Send the pin settings to the camera")
+        }
+    }
+}
+
+/// The ZWO controls the app has no named setting for: the SDK's own list, each with its range.
+struct ZWOControlRows: View {
+    @ObservedObject var model: CameraModel
+    let caps: ZWOCaps
+    var body: some View {
+        if !caps.controls.isEmpty, let z = model.advanced?.zwo {
+            Text("Other controls").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary).padding(.top, 2)
+                .help("Every writable control the camera lists that has no setting of its own above")
+            ForEach(caps.controls) { c in
+                let v = z.controls[c.type] ?? c.def
+                if c.isAction {
+                    HStack {
+                        Text(c.label).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reset") { model.setAdvanced(.zwoControl(c.type, 1), "\(c.label) reset") }.buttonStyle(ChipStyle())
+                    }.font(.system(size: 13.5)).help(c.detail + ". The cameras on the hub drop off for a moment, so stop any run first.")
+                } else if c.isSwitch {
+                    Toggle(c.label, isOn: Binding(get: { v != 0 }, set: { model.setAdvanced(.zwoControl(c.type, $0 ? 1 : 0), "\(c.label) \($0 ? "on" : "off")") }))
+                        .font(.system(size: 13.5)).help(c.detail)
+                } else {
+                    HStack(spacing: 6) {
+                        Text(c.label).foregroundStyle(.secondary)
+                        IntField(title: c.label, value: Binding(get: { v }, set: { let x = min(max($0, c.min), c.max); model.setAdvanced(.zwoControl(c.type, x), "\(c.label) \(x)") }), width: 60, live: false)
+                        Text("\(c.min)–\(c.max)").foregroundStyle(.tertiary)
+                    }.font(.system(size: 13.5)).help(c.detail + ". Press Return to set it.")
+                }
             }
         }
     }

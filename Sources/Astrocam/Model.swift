@@ -108,6 +108,12 @@ final class CameraModel: ObservableObject {
     @Published private(set) var caps: Capabilities?
     @Published private(set) var advanced: AdvancedState?
     @Published var coolerPower = 50
+    /// What starts each exposure, kept for each camera. Cameras without a trigger input stay on Software.
+    @Published var trigger = TriggerSetup() { didSet { saveTrigger() } }
+    @Published private(set) var bitDepth = 16
+    /// The camera's I/O lines as last read; nil when it has none.
+    @Published private(set) var gpio: GpioState?
+    @Published var triggerOutput = TriggerOutput()
     // Chameleon (Aravis) cameras
     @Published private(set) var chamCaps: ChameleonCaps?
     /// The settings the camera holds, as read back. Edits go through `setChameleon`.
@@ -516,6 +522,20 @@ final class CameraModel: ObservableObject {
                     if k.hasAntiDew, let v = d.object(forKey: "zwo.antiDew") as? Bool { saved.append(.zwoAntiDew(v)) }
                     for s in saved { try? cam.set(s) }
                 }
+                // Pixel depth, trigger output and the other ZWO controls come back as they were left.
+                var depth = 16
+                if let b = prefs.object(forKey: "bitDepth") as? Int, caps.bitDepths.contains(b), (try? cam.setBitDepth(b)) != nil { depth = b }
+                if let k = caps.zwo {
+                    for c in k.controls where !c.isAction {
+                        if let v = prefs.object(forKey: "zwo.ctl.\(c.type)") as? Int { try? cam.set(.zwoControl(c.type, v)) }
+                    }
+                }
+                var out = TriggerOutput()
+                if caps.trigger?.output == true {
+                    out = Self.loadTriggerOutput(prefs)
+                    if out.duration > 0 { try? cam.setTriggerOutput(out) }
+                }
+                let io = try? cam.gpioState()
                 let g2 = caps.zwo != nil ? try? cam.gainState() : g
                 let temp = cam.deviceTemperature()
                 let p = cam.properties
@@ -531,6 +551,10 @@ final class CameraModel: ObservableObject {
                     self.caps = caps
                     self.advanced = caps.zwo != nil ? cam.advanced() : adv
                     self.chamCaps = caps.chameleon
+                    self.bitDepth = depth
+                    self.triggerOutput = out
+                    self.gpio = io ?? nil
+                    if let tc = caps.trigger { self.trigger = tc.clamped(Self.loadTrigger(prefs)) } else { self.trigger = TriggerSetup() }
                     if let applied { self.cham = applied }
                     self.deviceTemp = temp
                     if let k = caps.chameleon {
@@ -664,6 +688,7 @@ final class CameraModel: ObservableObject {
 
     func refreshStatus() {
         guard connected else { return }
+        refreshGpio()
         cameraQueue.async {
             guard let cam = self.camera else { return }
             let driver = cam.properties.driver
@@ -830,7 +855,74 @@ final class CameraModel: ObservableObject {
         case .zwoHardwareBin(let v): defaults.set(v, forKey: "zwo.hardwareBin")
         case .zwoFlip(let v): defaults.set(v, forKey: "zwo.flip")
         case .zwoAntiDew(let v): defaults.set(v, forKey: "zwo.antiDew")
+        case .zwoControl(let t, let v): defaults.set(v, forKey: "zwo.ctl.\(t)")
         default: break
+        }
+    }
+
+    // MARK: - Pixel depth, trigger and GPIO
+
+    private func saveTrigger() {
+        defaults.set(trigger.source.rawValue, forKey: "trigger.source")
+        defaults.set(trigger.type.rawValue, forKey: "trigger.type")
+        defaults.set(trigger.polarity.rawValue, forKey: "trigger.polarity")
+    }
+
+    nonisolated static func loadTrigger(_ d: Prefs) -> TriggerSetup {
+        TriggerSetup(source: d.string(forKey: "trigger.source").flatMap(TriggerSource.init) ?? .software,
+                     type: d.string(forKey: "trigger.type").flatMap(TriggerType.init) ?? .edge,
+                     polarity: d.string(forKey: "trigger.polarity").flatMap(TriggerPolarity.init) ?? .high)
+    }
+
+    nonisolated static func loadTriggerOutput(_ d: Prefs) -> TriggerOutput {
+        TriggerOutput(pin: (d.object(forKey: "trigger.outPin") as? Int).flatMap(TriggerOutput.Pin.init) ?? .a,
+                      activeHigh: d.object(forKey: "trigger.outHigh") as? Bool ?? true,
+                      delay: d.object(forKey: "trigger.outDelay") as? Int ?? 0, duration: d.object(forKey: "trigger.outDuration") as? Int ?? 0)
+    }
+
+    func setBitDepth(_ b: Int) {
+        guard b != bitDepth else { return }
+        cameraQueue.async {
+            guard let cam = self.camera else { return }
+            do {
+                try cam.setBitDepth(b)
+                Task { @MainActor in
+                    self.bitDepth = b; self.defaults.set(b, forKey: "bitDepth")
+                    self.note("Frames are \(b)-bit." + (b == 8 ? " Counts run from 0 to 255." : ""))
+                }
+            } catch { Task { @MainActor in self.note("Pixel depth: \(error.localizedDescription)", error: true) } }
+        }
+    }
+
+    func applyTriggerOutput() {
+        let o = triggerOutput
+        defaults.set(o.pin.rawValue, forKey: "trigger.outPin"); defaults.set(o.activeHigh, forKey: "trigger.outHigh")
+        defaults.set(o.delay, forKey: "trigger.outDelay"); defaults.set(o.duration, forKey: "trigger.outDuration")
+        onCamera("Trigger output", { try $0.setTriggerOutput(o) }) {
+            self.note(o.duration > 0 ? "Trigger output \(o.pin.label): active \(o.activeHigh ? "high" : "low"), \(o.delay) µs after the trigger, for \(o.duration) µs." : "Trigger output \(o.pin.label) off.")
+        }
+    }
+
+    /// Starts the exposure that waits for a button trigger.
+    func fireTrigger() { onCamera("Trigger", { try $0.sendSoftTrigger() }) { self.note("Trigger sent.") } }
+
+    func refreshGpio() {
+        guard caps?.gpioLines ?? 0 > 0, !running else { return }
+        cameraQueue.async {
+            guard let cam = self.camera, let g = try? cam.gpioState() else { return }
+            Task { @MainActor in self.gpio = g }
+        }
+    }
+
+    func setGpio(direction: Int? = nil, values: Int? = nil) {
+        cameraQueue.async {
+            guard let cam = self.camera else { return }
+            do {
+                if let direction { try cam.setGpioDirection(direction) }
+                if let values { try cam.setGpioValues(values) }
+                let g = try cam.gpioState()
+                Task { @MainActor in self.gpio = g }
+            } catch { Task { @MainActor in self.note("GPIO: \(error.localizedDescription)", error: true) } }
         }
     }
 
@@ -855,7 +947,7 @@ final class CameraModel: ObservableObject {
         refreshDiskFree()
         sequenceDone = 0
         sequenceTotal = loop ? 0 : max(1, count)
-        liveActive = loop && (cameraStreams)
+        liveActive = loop && cameraStreams && trigger.source == .software
         fps = nil
         dropped = 0
         fpsMarks = []
@@ -982,9 +1074,11 @@ final class CameraModel: ObservableObject {
         finishing = false
         pollErrors = 0
         let id = runID
+        let trig = trigger, hasTrigger = caps?.trigger != nil
         cameraQueue.async {
             guard let cam = self.camera else { return }
             do {
+                if hasTrigger { try cam.setTrigger(trig) }
                 try cam.begin(exposure: settings.exposure, kind: settings.kind, bin: settings.bin, subframe: settings.sub)
                 Task { @MainActor in
                     guard self.runID == id, self.running else { return }
@@ -1030,7 +1124,7 @@ final class CameraModel: ObservableObject {
                 if p.ready { self.collectFrame(); return }
                 // A camera that stops answering, or a frame long overdue, ends the run.
                 self.pollErrors = p.phase == .error ? self.pollErrors + 1 : 0
-                let overdue = self.exposureStarted.map { Date().timeIntervalSince($0) > (self.exposureSettings?.exposure ?? 0) + 60 } ?? false
+                let overdue = !p.awaitingTrigger && self.exposureStarted.map { Date().timeIntervalSince($0) > (self.exposureSettings?.exposure ?? 0) + 60 } ?? false
                 if self.pollErrors >= 30 || overdue {
                     self.note(overdue ? "The camera sent no frame within 60 s of the exposure's end. Check the cable and try Expose again." :
                                         "The camera stopped answering. Check the cable and the 12 V supply, then try again.", error: true)

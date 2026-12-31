@@ -1,5 +1,6 @@
 import Foundation
 import CAtik
+import CASI
 
 // The camera's full set of settings: capability flags from ArtemisProperties and ArtemisCoolingInfo,
 // the camera-specific option table (enum CameraSpecificOptionsIDs in AtikDefs.h) and the SDK switches
@@ -174,12 +175,36 @@ extension AtikSDKCamera {
 
 extension SimulatedCamera {
     public func capabilities() -> Capabilities {
-        Capabilities(cameraFlags: 1 | 4 | 8 | 256, ccdFlags: 0, coolingFlags: 0x1f, color: false, continuousSupported: false, driver: .sim)
+        var c = Capabilities(cameraFlags: 1 | 2 | 4 | 8 | 64 | 256, ccdFlags: 0, coolingFlags: 0x1f, color: false, continuousSupported: false, driver: .sim)
+        c.bitDepths = [16, 8]
+        var t = TriggerCaps(); t.manual = true; t.external = true
+        if simZWO {
+            t.modes = [(.edge, .high), (.edge, .low), (.level, .high), (.level, .low)]; t.output = true
+            c.hasAdvanced = false
+            var z = ZWOCaps()
+            z.bandwidthMin = 40; z.bandwidthMax = 100; z.hasHighSpeed = true; z.hasHardwareBin = true; z.hasFlip = true; z.hasAntiDew = true
+            z.bins = [1, 2, 3, 4]
+            z.controls = [
+                ZWOControl(type: Int(ASI_FAN_ON.c), name: "FanOn", detail: "Switch the camera fan on or off", min: 0, max: 1, def: 0),
+                ZWOControl(type: Int(ASI_FAN_ADJUST.c), name: "FanAdjust", detail: "Fan speed", min: 0, max: 10, def: 5),
+                ZWOControl(type: Int(ASI_PWRLED_BRIGNT.c), name: "PwrLedBrightness", detail: "Brightness of the power LED", min: 0, max: 5, def: 5),
+                ZWOControl(type: Int(ASI_USBHUB_RESET.c), name: "UsbHubReset", detail: "Reset the camera's USB hub", min: 0, max: 1, def: 0),
+                ZWOControl(type: Int(ASI_GAMMA.c), name: "Gamma", detail: "Gamma of the video output", min: 1, max: 100, def: 50),
+            ]
+            z.bitDepths = [16, 8]
+            z.trigger = t
+            c.zwo = z
+        } else {
+            c.gpioLines = simGpio.lines
+        }
+        c.trigger = t
+        return c
     }
 
     public func advanced() -> AdvancedState {
         let w: (Int) -> [UInt8] = { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
         var s = AdvancedState(preview: simPreview, hotPixelRemoval: simHotPixels, darkMode: false)
+        if simZWO { var z = simZWOState; z.controls = simControls; s.zwo = z; return s }
         let g = (try? gainState()) ?? GainState()
         let values: [UInt16: [UInt8]] = [
             1: w(Int(g.mode.code)), 2: [1] + w(0) + w(200), 3: [1] + w(70) + w(400), 4: [1] + w(300) + w(1000),
@@ -198,6 +223,12 @@ extension SimulatedCamera {
         case .preview(let on): simPreview = on
         case .hotPixelRemoval(let on): simHotPixels = on
         case .option(let id, let v): simOptions[id] = Int(v)
+        case .zwoBandwidth(let v): simZWOState.bandwidth = v
+        case .zwoHighSpeed(let v): simZWOState.highSpeed = v
+        case .zwoHardwareBin(let v): simZWOState.hardwareBin = v
+        case .zwoFlip(let v): simZWOState.flip = v
+        case .zwoAntiDew(let v): simZWOState.antiDew = v
+        case .zwoControl(let t, let v): simControls[t] = v
         case .coolerPower: break
         default: throw CameraError("not available on this camera")
         }
