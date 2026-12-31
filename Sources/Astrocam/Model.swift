@@ -144,7 +144,7 @@ final class CameraModel: ObservableObject {
         if let z = caps?.zwo, !z.bins.isEmpty { return Array(Set(z.bins)).sorted() }
         return [1, 2, 3, 4, 6, 8].filter { $0 <= maxBin }
     }
-    /// Cameras whose exposure time is a field in µs, ms or s with a log slider.
+    /// Cameras whose exposure time is a field in ms or s with a log slider.
     var wideExposure: Bool { chamCaps != nil || caps?.zwo != nil || caps?.moravian != nil }
     @Published var exposure: Double {
         didSet {

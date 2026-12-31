@@ -204,11 +204,10 @@ extension CameraModel {
         return nil
     }
 
-    /// A time in the shortest unit that keeps it readable: "32 µs", "10 ms", "0.1 s", "60 s".
+    /// A time in milliseconds below 0.1 s and in seconds above: "0.032 ms", "10 ms", "0.1 s", "60 s".
     static func timeLabel(_ t: Double) -> String {
-        t < 1e-3 ? String(format: "%g µs", (t * 1e6 * 100).rounded() / 100)
-                 : t < 0.1 ? String(format: "%g ms", (t * 1e3 * 100).rounded() / 100)
-                 : String(format: "%g s", (t * 100).rounded() / 100)
+        t < 0.1 ? String(format: "%g ms", (t * 1e3 * 1000).rounded() / 1000)
+                : String(format: "%g s", (t * 100).rounded() / 100)
     }
 }
 
@@ -568,12 +567,13 @@ struct OptionsPanel: View {
     }
 }
 
-/// The exposure time on every camera: a field in microseconds, milliseconds or seconds, and a slider that runs on
-/// a log scale from the camera's shortest time to its longest.
+/// The exposure time on every camera: a field in milliseconds or seconds, and a slider that runs on a log scale
+/// from 1 ms (or the camera's shortest time, if longer) to the camera's longest.
 struct ExposureTime: View {
     @ObservedObject var model: CameraModel
     @AppStorage("exposureUnit") private var unit = "ms"
-    private var scale: Double { unit == "µs" ? 1e-6 : unit == "ms" ? 1e-3 : 1 }
+    private var scale: Double { unit == "s" ? 1 : 1e-3 }   // "ms", and "µs" from an older version
+    private var sliderMin: Double { min(max(model.minExposure, 1e-3), model.maxExposure) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -581,13 +581,13 @@ struct ExposureTime: View {
                 Text("Time").font(.system(size: 13.5)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
                 NumberField(title: unit, value: Binding(get: { model.shownExposure.wrappedValue / scale }, set: { model.shownExposure.wrappedValue = min(max($0 * scale, model.minExposure), model.maxExposure) }),
                             width: 76, format: .number.precision(.fractionLength(0...4)).grouping(.never), live: false)
-                Segmented(selection: $unit, options: [("µs", "µs"), ("ms", "ms"), ("s", "s")])
+                Segmented(selection: Binding(get: { unit == "s" ? "s" : "ms" }, set: { unit = $0 }), options: [("ms", "ms"), ("s", "s")])
             }
             .help(model.frameType == .bias ? "A bias uses the camera's shortest exposure, \(CameraModel.timeLabel(model.minExposure))"
                   : "Exposure time. Minimum \(CameraModel.timeLabel(model.minExposure)), maximum \(CameraModel.timeLabel(model.maxExposure)).")
-            Slider(value: Binding(get: { log10(max(model.shownExposure.wrappedValue, model.minExposure)) },
-                                  set: { model.shownExposure.wrappedValue = min(max(pow(10, $0), model.minExposure), model.maxExposure) }),
-                   in: log10(model.minExposure)...log10(model.maxExposure))
+            Slider(value: Binding(get: { log10(min(max(model.shownExposure.wrappedValue, sliderMin), model.maxExposure)) },
+                                  set: { model.shownExposure.wrappedValue = min(max(pow(10, $0), sliderMin), model.maxExposure) }),
+                   in: log10(sliderMin)...log10(max(model.maxExposure, sliderMin * 1.0001)))
                 .help("Exposure time on a log scale")
         }
     }
