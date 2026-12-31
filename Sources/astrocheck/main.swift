@@ -41,7 +41,7 @@ let args = Array(CommandLine.arguments.dropFirst())
 do {
     switch args.first {
     case nil:
-        print("Atik SDK \(AtikSDK.version), Aravis \(Aravis.version), ZWO ASI SDK \(ZWOSDK.version)")
+        print("Atik SDK \(AtikSDK.version), Aravis \(Aravis.version), ZWO ASI SDK \(ZWOSDK.version), Moravian gxccd \(MoravianSDK.version)")
         let devs = Devices.scan()
         if devs.isEmpty { print("no cameras found") }
         for (i, d) in devs.enumerated() { print("  [\(i)] \(d.driver.rawValue)  \(d.name)  serial \(d.serial)") }
@@ -137,6 +137,18 @@ do {
                       g.presets.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\(g.labels[$0.key] ?? $0.key.label): gain \($0.value.gain) offset \($0.value.offset)" }.joined(separator: "; "))
             }
             if let z = cam.advanced().zwo { print("settings: \(z)") }
+        } else if d.driver == .moravian {
+            if let k = cam.capabilities().moravian {
+                print(String(format: "exposure %.6g–%.6g s  max bin %d,%d (asymmetric %@)  subframe %@  gain %@  read modes %@  cooler %@  shutter %@  fan %@  window heat %@  preflash %@  GPS %@  trigger %@  color %@",
+                             k.exposureMin, k.exposureMax, k.maxBinX, k.maxBinY, k.asymmetricBinning ? "yes" : "no", k.subframe ? "yes" : "no",
+                             k.hasGain ? "0–\(k.gainMax)" : "n/a", k.readModes.isEmpty ? "n/a" : k.readModes.joined(separator: ", "),
+                             k.hasCooler ? "yes" : "no", k.hasShutter ? "yes" : "no", k.hasFan ? "yes" : "no", k.hasWindowHeating ? "yes" : "no",
+                             k.hasPreflash ? "yes" : "no", k.hasGPS ? "yes" : "no", k.hasTrigger ? "yes" : "no", k.color ? "yes" : "no"))
+                print("filters: \(k.filters.map(\.name).joined(separator: ", "))")
+            }
+            let c = try cam.cooling()
+            print("sensor \(c.temperature.map { String(format: "%.2f C", $0) } ?? "?")  cooler on \(c.on)  power \(c.power.map { String(format: "%.0f%%", 100 * $0) } ?? "?")")
+            if let m = cam.advanced().moravian { print("state: \(m)") }
         } else {
             let c = try cam.cooling()
             print("sensor \(c.temperature.map { String(format: "%.2f C", $0) } ?? "?")  cooler on \(c.on)  power \(c.power ?? -1)")

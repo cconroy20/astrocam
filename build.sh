@@ -34,11 +34,12 @@ install_name_tool -delete_rpath "$PWD/Vendor/lib" "$EXE" 2>/dev/null || true
 # named it is rewritten the same way. The walk repeats on each copy, so the whole tree arrives. Atik's libusb and
 # the rebuilt one are both libusb-1.0.0.dylib with compatibility version 7.0.0; the app carries one copy, the rebuilt
 # one, and the Atik and ZWO libraries load it through @rpath (ZWO's needs compatibility 5.0.0 or newer, and every
-# libusb symbol it imports is in the rebuilt copy). The executable does not link ZWO's library; it opens it with
-# dlopen (Sources/CASI), so the library is copied here only to be there.
-cp Vendor/lib/libatikcameras.dylib Vendor/lib/libASICamera2.dylib "$FW/"
+# libusb symbol it imports is in the rebuilt copy). Moravian's libgxccd (minos 11, compatibility 1.0.0 for libusb) loads
+# it the same way. The executable links neither ZWO's library nor Moravian's; it opens them with dlopen
+# (Sources/CASI, Sources/CMoravian), so they are copied here only to be there.
+cp Vendor/lib/libatikcameras.dylib Vendor/lib/libASICamera2.dylib Vendor/lib/libgxccd.dylib "$FW/"
 typeset -A done_
-queue=("$EXE" "$FW/libatikcameras.dylib" "$FW/libASICamera2.dylib")
+queue=("$EXE" "$FW/libatikcameras.dylib" "$FW/libASICamera2.dylib" "$FW/libgxccd.dylib")
 resolve() {   # NAME-or-PATH -> real path of a library outside macOS
   local d=$1
   case $d in
@@ -54,7 +55,7 @@ while (( ${#queue} )); do
     case $dep in /usr/lib/*|/System/*) continue ;; esac
     [[ $dep == @executable_path/* || $dep == @loader_path/* ]] && continue
     name=${dep:t}
-    [[ $dep == @rpath/libatikcameras.dylib || $dep == @rpath/libASICamera2.dylib || $name == ${f:t} ]] && { [[ $f == "$FW/$name" ]] && continue; }
+    [[ $dep == @rpath/libatikcameras.dylib || $dep == @rpath/libASICamera2.dylib || $dep == @rpath/libgxccd.dylib || $name == ${f:t} ]] && { [[ $f == "$FW/$name" ]] && continue; }
     if [[ ! -f "$FW/$name" ]]; then
       src=$(resolve "$dep")
       [[ -f $src ]] || { echo "cannot find $dep (needed by $f)"; exit 1; }
@@ -83,7 +84,7 @@ if [[ ! -f build/AppIcon.icns || tools/make_icon.swift -nt build/AppIcon.icns ]]
   iconutil -c icns "$T/AppIcon.iconset" -o build/AppIcon.icns; rm -rf "$T"
 fi
 cp build/AppIcon.icns "$APP/Contents/Resources/"
-cp Vendor/ASICamera2-license.txt "$APP/Contents/Resources/"
+cp Vendor/ASICamera2-license.txt Vendor/Moravian-license.txt "$APP/Contents/Resources/"
 # The newest macOS version any bundled library was built for sets the minimum. ZWO's library is built for macOS 15
 # but is loaded lazily, so it does not raise the minimum: on macOS 14 the app runs without ZWO cameras.
 MINOS=14.0

@@ -230,7 +230,7 @@ struct EmptyTabs: View {
     var body: some View {
         VStack(spacing: 10) {
             Text("No camera found").font(.system(size: 16.5, weight: .semibold)).foregroundStyle(Theme.text)
-            Text("Plug in an Atik, ZWO or Chameleon camera and a tab opens. The simulator needs no camera.")
+            Text("Plug in an Atik, ZWO, Moravian or Chameleon camera and a tab opens. The simulator needs no camera.")
                 .font(.system(size: 13.5)).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Text("If the camera does not appear:").foregroundStyle(Theme.text)

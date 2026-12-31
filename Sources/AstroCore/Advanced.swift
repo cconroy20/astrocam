@@ -23,6 +23,7 @@ public struct Capabilities: Sendable {
     public var bitDepths: [Int] = [16]
     /// Number of general-purpose I/O lines, 0 when the camera has none.
     public var gpioLines = 0
+    public var moravian: MoravianCaps?
 
     public static let cameraFlagNames: [(Int, String)] = [
         (1, "readout FIFO"), (2, "external trigger"), (4, "preview mode"), (8, "subsampled readout"),
@@ -94,6 +95,7 @@ public struct AdvancedState: Sendable {
     public var windowHeater: Int?               // 0–255
     public var darkMode: Bool?
     public var zwo: ZWOState?
+    public var moravian: MoravianState?
 }
 
 public enum AdvancedSetting: Sendable {
@@ -112,6 +114,7 @@ public enum AdvancedSetting: Sendable {
     case zwoAntiDew(Bool)
     /// Any other writable control in the SDK's table, by control type and value.
     case zwoControl(Int, Int)
+    case moravian(MoravianSetting)
 }
 
 extension AtikSDKCamera {

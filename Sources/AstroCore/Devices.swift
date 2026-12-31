@@ -8,8 +8,9 @@ public enum DriverLock {
     public static let atik = NSRecursiveLock()
     public static let aravis = NSRecursiveLock()
     public static let zwo = NSRecursiveLock()
+    public static let moravian = NSRecursiveLock()
     public static func of(_ d: CameraDriver) -> NSRecursiveLock? {
-        switch d { case .atik: return atik; case .aravis: return aravis; case .zwo: return zwo; case .sim: return nil }
+        switch d { case .atik: return atik; case .aravis: return aravis; case .zwo: return zwo; case .moravian: return moravian; case .sim: return nil }
     }
     public static func withLock<T>(_ d: CameraDriver, _ body: () throws -> T) rethrows -> T {
         guard let l = of(d) else { return try body() }
@@ -29,6 +30,7 @@ public enum Devices {
         if !skip.contains(.atik) { out += DriverLock.withLock(.atik) { AtikSDK.devices(retry: retry) } }
         if !skip.contains(.aravis) { out += DriverLock.withLock(.aravis) { Aravis.devices(retry: retry) } }
         if !skip.contains(.zwo) { out += DriverLock.withLock(.zwo) { ZWOSDK.devices() } }
+        if !skip.contains(.moravian) { out += DriverLock.withLock(.moravian) { MoravianSDK.devices() } }
         return out
     }
 
@@ -46,6 +48,7 @@ public enum Devices {
         case .atik: return try AtikSDKCamera(device: d)
         case .aravis: return try AravisCamera(device: d)
         case .zwo: return try ZWOCamera(device: d)
+        case .moravian: return try MoravianCamera(device: d)
         case .sim: return SimulatedCamera()
         }
     }

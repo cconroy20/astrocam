@@ -22,6 +22,7 @@ struct ControlColumn: View {
                     if model.caps?.hasAdvanced ?? true { OptionsPanel(model: model) }
                     if let k = model.chamCaps { ChameleonOptionsPanel(model: model, caps: k) }
                     if let k = model.caps?.zwo { ZWOOptionsPanel(model: model, caps: k) }
+                    if let k = model.caps?.moravian { MoravianOptionsPanel(model: model, caps: k) }
                     ExposurePanel(model: model)
                 }
                 SavingPanel(model: model)
@@ -92,6 +93,8 @@ struct CameraPanel: View {
                           ? String(format: "%@ %@, %.2f µm pixels, Aravis %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
                           : model.driver == .zwo
                           ? String(format: "%@ %@, %.2f µm pixels, ZWO ASI SDK %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
+                          : model.driver == .moravian
+                          ? String(format: "%@ %@, %.2f µm pixels, Moravian gxccd %@", p.manufacturer, p.model, p.pixelX, p.driverVersion)
                           : String(format: "%@ %@, %.2f µm pixels, Atik SDK %d", p.manufacturer, p.model, p.pixelX, p.sdkVersion))
                 if model.isSimulated {
                     Text("Simulated camera: the frames are made up, no hardware").font(.system(size: 12.5)).foregroundStyle(Theme.heading)

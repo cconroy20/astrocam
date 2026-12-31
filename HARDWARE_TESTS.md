@@ -65,3 +65,24 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 - ZWO Other controls: every writable control in `ASIGetControlCaps` that has no setting above appears with the SDK's range. Setting a value outside the range is brought inside it.
 - Atik GPIO on a camera with the GPIO flag: the lines listed match the SDK's line count. Before wiring anything, set a line to Out, set its level and measure the pin, then set the line to In and measure again. This checks the assumption that a set bit in the direction mask is an output. The level of an input line follows a signal applied to the pin within 2 seconds.
 - Atik option table: IDs 12, 13, 15, 18, 20 and 88 appear only on cameras that have them. Setting 12, 13, 18 or 20 takes effect and reads back.
+
+## Moravian
+
+The backend has never run on a camera. Start with `astrocheck info` and read the capability lines against the camera's data sheet. A camera on a powered hub is the best first test.
+
+- A scan lists the camera by its ID. With the camera open in a tab, a second scan still lists it. If the library drops an open camera from its list, the + menu and the tab still work, because the app adds open cameras back, but note it.
+- Orientation. A frame of a real scene, with north known, shows the same way up as the same scene through a ZWO or Atik camera. The backend reverses the library's rows on the reading that the library's first row is the bottom of the sensor. Check also that a subframe with the origin in the top left of the sensor lands there: the library counts subframe y from the top.
+- Byte order and bit depth. Counts read sensibly (a capped dark sits near the bias, `GIP_BIAS_PIXEL_VALUE`), the saturation level matches `GIP_MAX_PIXEL_VALUE` and BITDEPTH in the FITS header, and the depth follows a change of read mode and of binning.
+- Binning. At 2× and 3× the frame has the full sensor width and height divided by the bin, with no black strip. The backend passes the region in unbinned pixels and expects the binned size back; if `gxccd_read_image` fails with a size error, the region is meant in binned pixels. The library's `HWBinning` and `BinningSum` ini settings decide whether binning is in the sensor and whether it sums.
+- Subframe. The smallest width and height the camera takes (the backend assumes 8 pixels) and whether it keeps an exact origin.
+- Gain. The register range, the dB and times-signal values against the data sheet, and EGAIN against a measured conversion gain. The library has no gain read-back, so check that the value shown is the value in effect after a reconnect.
+- Read modes. The list, the noise and speed of each, and whether the default mode is the one the data sheet calls default. A read mode change changes the maximum pixel value.
+- Cooling. A setpoint 20 °C below ambient is reached at the ramp rate, and the power readout follows it. What the cooler does after Warm Up reaches ambient (whether the Peltier idles or still holds the air temperature). What the camera does when the app quits or the tab closes with the cooler on: the library's ramp runs inside the library, so it may stop at release. Whether the app's guess that a cooler is on at connection (power above 5%) is right after a restart.
+- Fan and window heating: each setting is audible or measurable, and a saved value returns at connection.
+- Filter wheel. The ini file names appear, the wheel moves to each filter, FILTER in the FITS header matches, and Reinit reads the list again. The wheel position at connection is unknown, so the menu shows "Not set" until the first change.
+- Shutter and preflash are written for cameras that report them (CCD models) and were not written with a CMOS camera in mind. Check them only if the camera reports them.
+- GPS. If the camera has a module, the status line shows a fix, and DATE-OBS from `gxccd_get_image_time_stamp` is within a second of the computer clock. It is not known whether the stamp is the start or the end of the exposure; the backend treats it as the start.
+- Hardware trigger. The exposure waits, a pulse starts it, and Stop ends the wait without hanging the window.
+- Stop in the middle of a long exposure (`gxccd_abort_exposure` with no download), then a new exposure: the old frame does not come back.
+- Unplug during an exposure and during a loop. The tab shows a hollow dot and reconnects at replug.
+- A scan with the camera open and a loop running does not disturb the loop (the app skips the driver while a camera exposes).

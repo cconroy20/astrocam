@@ -127,22 +127,22 @@ final class CameraModel: ObservableObject {
 
     // Exposure
     /// The shortest exposure: Atik's stated minimum for the Apx26, the camera's own bound for a Chameleon.
-    var minExposure: Double { chamCaps.map { max($0.exposureMin, 1e-5) } ?? caps?.zwo.map { $0.exposureMin } ?? 0.001 }
-    var maxExposure: Double { chamCaps?.exposureMax ?? caps?.zwo?.exposureMax ?? 3600 }
+    var minExposure: Double { chamCaps.map { max($0.exposureMin, 1e-5) } ?? caps?.zwo.map { $0.exposureMin } ?? caps?.moravian.map { $0.exposureMin } ?? 0.001 }
+    var maxExposure: Double { chamCaps?.exposureMax ?? caps?.zwo?.exposureMax ?? caps?.moravian?.exposureMax ?? 3600 }
     /// Cameras that bin in the sensor or the SDK (Chameleon, ZWO); the Atik cameras bin only in software.
     /// The target temperatures the cooler takes: the ZWO SDK's range for the camera, else a sane range for an Atik.
     var setpointRange: ClosedRange<Double> {
         if let z = caps?.zwo { return Double(z.targetMin)...Double(z.targetMax) }
         return -50...30
     }
-    var maxBin: Int { chamCaps?.maxBin ?? caps?.zwo?.maxBin ?? props?.maxBin ?? 1 }
+    var maxBin: Int { chamCaps?.maxBin ?? caps?.zwo?.maxBin ?? caps?.moravian?.maxBin ?? props?.maxBin ?? 1 }
     /// The binnings offered: the ZWO's own list, else 1× to 4×, then 6× and 8× where the camera goes that far.
     var binOptions: [Int] {
         if let z = caps?.zwo, !z.bins.isEmpty { return Array(Set(z.bins)).sorted() }
         return [1, 2, 3, 4, 6, 8].filter { $0 <= maxBin }
     }
     /// Cameras whose exposure time is a field in µs, ms or s with a log slider.
-    var wideExposure: Bool { chamCaps != nil || caps?.zwo != nil }
+    var wideExposure: Bool { chamCaps != nil || caps?.zwo != nil || caps?.moravian != nil }
     @Published var exposure: Double {
         didSet {
             defaults.set(exposure, forKey: "exposure")
@@ -568,6 +568,10 @@ final class CameraModel: ObservableObject {
                         self.exposure = min(max(self.exposure, k.exposureMin), k.exposureMax)
                         self.bin = min(max(self.bin, 1), k.maxBin)
                         if !p.superSpeed { self.note("The camera is on a \(p.linkSpeed) link, not SuperSpeed. Use a USB 3 cable and port.", error: true) }
+                    }
+                    if let k = caps.moravian {
+                        self.exposure = min(max(self.exposure, k.exposureMin), k.exposureMax)
+                        self.bin = min(max(self.bin, 1), k.maxBin)
                     }
                     if let c, c.on { self.note("Cooler is already on.") }
                     if self.subframe.width > p.width || self.subframe.height > p.height ||

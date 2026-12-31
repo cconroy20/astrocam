@@ -117,6 +117,8 @@ public enum FITS {
         if !meta.object.isEmpty { c.append(FITSCard("OBJECT", .string(meta.object))) }
         if !meta.observer.isEmpty { c.append(FITSCard("OBSERVER", .string(meta.observer))) }
         if !meta.telescope.isEmpty { c.append(FITSCard("TELESCOP", .string(meta.telescope))) }
+        // A Moravian camera with a filter wheel knows which filter it set; that name wins over the Save file field.
+        if let n = f.moravian?.filter { c.append(FITSCard("FILTER", .string(n), "filter from the camera's wheel")) }
         if !meta.filter.isEmpty { c.append(FITSCard("FILTER", .string(meta.filter))) }
         if meta.focalLength > 0 { c.append(FITSCard("FOCALLEN", .double(meta.focalLength, 1), "mm")) }
         let cam = f.camera
@@ -161,6 +163,18 @@ public enum FITS {
                   FITSCard("HISPEED", .bool(z.highSpeed), "high-speed mode"),
                   FITSCard("USBBW", .int(z.bandwidth), "USB bandwidth, percent")]
         }
+        if let m = f.moravian {
+            c += [FITSCard("GAIN", .int(m.gain), "camera gain register"),
+                  FITSCard("BITDEPTH", .int(f.bitDepth), "bits in the counts; counts are unscaled")]
+            if let g = m.gainDB { c.append(FITSCard("GAINDB", .double(g, 2), "dB, from the SDK")) }
+            if let g = m.gainTimes { c.append(FITSCard("GAINX", .double(g, 3), "times signal, from the SDK")) }
+            if let e = m.electronsPerADU, f.binX == 1 { c.append(FITSCard("EGAIN", .double(e, 4), "electrons per ADU, from the SDK")) }
+            if !m.readMode.isEmpty { c.append(FITSCard("READMODE", .string(m.readMode), "camera read mode")) }
+            if let t = m.hotTemperature { c.append(FITSCard("HOTTEMP", .double(t, 1), "C, cooler hot side")) }
+            c += [FITSCard("FANSPEED", .int(m.fan), "cooling fan setting"), FITSCard("WINDHEAT", .int(m.windowHeating), "window heating setting")]
+            if m.triggered { c.append(FITSCard("TRIGGER", .bool(true), "exposure started by the trigger port")) }
+            if m.gpsStamped { c.append(FITSCard("TIMESYS", .string("UTC"), "DATE-OBS comes from the camera's GPS")) }
+        }
         if meta.plateScale > 0 {
             c.append(FITSCard("PIXSCALE", .double(meta.plateScale * Double(f.binX), 4), "arcsec/pixel, from the plate scale set"))
         } else if meta.focalLength > 0, cam.pixelX > 0 {
@@ -173,6 +187,7 @@ public enum FITS {
         c.append(FITSCard("SWCREATE", .string(software), "software"))
         if cam.driver == .atik { c.append(FITSCard("SDKVER", .int(cam.sdkVersion), "Atik SDK version")) }
         if cam.driver == .zwo { c.append(FITSCard("SDKVER", .string(cam.driverVersion), "ZWO ASI SDK version")) }
+        if cam.driver == .moravian { c.append(FITSCard("SDKVER", .string(cam.driverVersion), "Moravian gxccd library version")) }
         if cam.driver == .aravis { c.append(FITSCard("ARAVIS", .string(cam.driverVersion), "Aravis version")) }
         // One card per keyword (COMMENT and HISTORY may repeat): the first wins.
         var seen = Set<String>()

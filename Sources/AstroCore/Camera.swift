@@ -26,8 +26,8 @@ func check(_ code: Int32, _ what: String) throws {
 
 /// Which library talks to a camera.
 public enum CameraDriver: String, Sendable {
-    case atik, aravis, zwo, sim
-    public var label: String { switch self { case .atik: "Atik SDK"; case .aravis: "Aravis"; case .zwo: "ZWO ASI SDK"; case .sim: "simulator" } }
+    case atik, aravis, zwo, moravian, sim
+    public var label: String { switch self { case .atik: "Atik SDK"; case .aravis: "Aravis"; case .zwo: "ZWO ASI SDK"; case .moravian: "Moravian gxccd"; case .sim: "simulator" } }
 }
 
 public struct DeviceInfo: Identifiable, Hashable, Sendable {
@@ -260,6 +260,8 @@ public struct Frame: Sendable {
     public var runIndex = 0, runCount = 0
     /// ZWO advanced settings at the time of the frame (from the cached telemetry, not read per frame).
     public var zwo: ZWOState?
+    /// Moravian settings at the time of the frame: filter, gain, read mode, fan, GPS stamp.
+    public var moravian: MoravianFrameInfo?
     public var temperature: Double?
     public var setpoint: Double?
     public var gain: GainState?
