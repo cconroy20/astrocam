@@ -16,6 +16,12 @@ public struct Capabilities: Sendable {
     public var hasCooling = true, hasPresets = true, hasReadoutSpeed = true, hasAdvanced = true
     public var chameleon: ChameleonCaps?
     public var zwo: ZWOCaps?
+    /// The triggers the camera takes, nil when it has no trigger input.
+    public var trigger: TriggerCaps?
+    /// The pixel depths the camera sends, e.g. [16, 8]; one entry means no choice.
+    public var bitDepths: [Int] = [16]
+    /// Number of general-purpose I/O lines, 0 when the camera has none.
+    public var gpioLines = 0
 
     public static let cameraFlagNames: [(Int, String)] = [
         (1, "readout FIFO"), (2, "external trigger"), (4, "preview mode"), (8, "subsampled readout"),
@@ -67,7 +73,13 @@ public let optionTable: [(id: UInt16, name: String, note: String, editable: Bool
     (6, "GOCustomOffset", "custom offset", false, true),
     // The options Atik documents for Apx cameras. Options for other lines (EvenIllumination and PadData for
     // Horizon, BitSendMode for ACIS, 16BitMode for ChemiMOS, ReadoutModeTE and ADC1OffsetTE for TE) are left out.
+    (12, "EvenIllumination", "0 off, 1 on: evens out the illumination across the frame (Horizon cameras)", true, false),
+    (13, "PadData", "0 off, 1 on: pads the frame data (Horizon cameras)", true, false),
     (14, "ExposureSpeed", "0 power save, 1 normal, 2 fast", false, true),
+    (15, "BitSendMode", "how the camera sends bits (ACIS cameras); shown, not set here", false, false),
+    (18, "16BitMode", "0 off, 1 on: 16-bit conversion (ChemiMOS cameras)", true, false),
+    (20, "ReadoutModeTE", "0 lowest noise, 1 low noise, 2 preview (TE series)", true, false),
+    (88, "ADC1OffsetTE", "converter offset (TE series); shown, not set here", false, false),
     (200, "FX3Version", "USB controller firmware", false, false),
     (201, "FPGAVersion", "FPGA firmware", false, false),
 ]
@@ -97,6 +109,8 @@ public enum AdvancedSetting: Sendable {
     case zwoHardwareBin(Bool)
     case zwoFlip(Int)                           // 0 none, 1 horizontal, 2 vertical, 3 both
     case zwoAntiDew(Bool)
+    /// Any other writable control in the SDK's table, by control type and value.
+    case zwoControl(Int, Int)
 }
 
 extension AtikSDKCamera {
@@ -110,6 +124,9 @@ extension AtikSDKCamera {
         if ArtemisColourProperties(h, &type, &a, &b, &d, &e) == 0 { c.color = type == ARTEMIS_COLOUR_RGGB }
         c.continuousSupported = ArtemisContinuousExposingModeSupported(h) != 0
         c.fastMode = ArtemisHasFastMode(h) != 0
+        if cameraFlags & 2 != 0 { var t = TriggerCaps(); t.external = true; c.trigger = t }
+        if cameraFlags & 256 != 0 { c.bitDepths = [16, 8] }
+        c.gpioLines = (try? gpioState())?.lines ?? 0
         return c
     }
 

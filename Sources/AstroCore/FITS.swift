@@ -146,6 +146,10 @@ public enum FITS {
             if cam.adcBits > 0 { c.append(FITSCard("ADCBITS", .int(cam.adcBits), "sensor converter depth")) }
             if !f.pixelFormat.isEmpty { c.append(FITSCard("PIXFMT", .string(f.pixelFormat), "camera pixel format")) }
         }
+        if let t = f.trigger {
+            c.append(FITSCard("TRIGGER", .string(t), "exposure started by a trigger"))
+            if t.contains("level") { c.append(FITSCard("COMMENT", nil, "Level trigger: the signal sets the exposure; EXPTIME is the nominal value.")) }
+        }
         if let e = f.egain { c.append(FITSCard("EGAIN", .double(e, 4), "electrons per ADU at this gain, from the SDK")) }
         if let g = f.gainDB { c.append(FITSCard("GAIN", .double(g, 2), "dB")) }
         if let b = f.blackLevel { c.append(FITSCard("BLKLEVEL", .double(b, 3), "percent")) }

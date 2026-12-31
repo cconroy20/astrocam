@@ -131,9 +131,104 @@ public struct ExposureProgress: Sendable {
     public var phase: ExposurePhase = .idle
     public var remaining = 0.0
     public var download = 0
-    public init(ready: Bool = false, phase: ExposurePhase = .idle, remaining: Double = 0, download: Int = 0) {
+    /// True while the camera is armed and waits for a trigger; the exposure starts when it arrives.
+    public var awaitingTrigger = false
+    public init(ready: Bool = false, phase: ExposurePhase = .idle, remaining: Double = 0, download: Int = 0, awaitingTrigger: Bool = false) {
         self.ready = ready; self.phase = phase; self.remaining = remaining; self.download = download
+        self.awaitingTrigger = awaitingTrigger
     }
+}
+
+/// What starts an exposure. Software starts it at once. Manual arms the camera and starts it when the app sends a
+/// software trigger (a button, for testing without a wire). External arms it and starts it on a signal at the camera's
+/// trigger input.
+public enum TriggerSource: String, CaseIterable, Identifiable, Sendable {
+    case software, manual, external
+    public var id: String { rawValue }
+    public var label: String { switch self { case .software: "Software"; case .manual: "Button"; case .external: "External" } }
+}
+
+/// An edge starts the exposure and the exposure time sets its length. A level starts it when the signal goes active
+/// and ends it when the signal goes inactive.
+public enum TriggerType: String, CaseIterable, Identifiable, Sendable {
+    case edge, level
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+/// The active direction of the signal: rising or falling for an edge, high or low for a level.
+public enum TriggerPolarity: String, CaseIterable, Identifiable, Sendable {
+    case high, low
+    public var id: String { rawValue }
+    public func label(_ t: TriggerType) -> String {
+        switch (t, self) { case (.edge, .high): "Rising"; case (.edge, .low): "Falling"; case (.level, .high): "High"; case (.level, .low): "Low" }
+    }
+}
+
+public struct TriggerSetup: Equatable, Sendable {
+    public var source = TriggerSource.software
+    public var type = TriggerType.edge
+    public var polarity = TriggerPolarity.high
+    public init(source: TriggerSource = .software, type: TriggerType = .edge, polarity: TriggerPolarity = .high) {
+        self.source = source; self.type = type; self.polarity = polarity
+    }
+    /// A short description for the log and the FITS header: "external, rising edge".
+    public var summary: String {
+        switch source {
+        case .software: "software"
+        case .manual: "button"
+        case .external: "external, \(polarity.label(type).lowercased()) \(type.rawValue)"
+        }
+    }
+}
+
+/// What a camera reports about triggers. A camera lists only the modes its SDK names: the Atik SDK offers one
+/// external trigger with no edge, level or polarity to choose, the ZWO SDK lists each mode.
+public struct TriggerCaps: Sendable {
+    public var manual = false
+    public var external = false
+    /// The (type, polarity) pairs the camera takes for an external trigger; empty means the camera has one fixed mode.
+    public var modes: [(type: TriggerType, polarity: TriggerPolarity)] = []
+    /// The camera has trigger output pins (A and B) that can be set.
+    public var output = false
+    public init() {}
+    public var types: [TriggerType] { TriggerType.allCases.filter { t in modes.contains { $0.type == t } } }
+    public func polarities(for t: TriggerType) -> [TriggerPolarity] { TriggerPolarity.allCases.filter { p in modes.contains { $0.type == t && $0.polarity == p } } }
+    public var sources: [TriggerSource] { [.software] + (manual ? [.manual] : []) + (external ? [.external] : []) }
+    /// A setup this camera can run: the nearest mode when the camera lacks the one asked for.
+    public func clamped(_ t: TriggerSetup) -> TriggerSetup {
+        var r = t
+        if !sources.contains(r.source) { r.source = .software }
+        if r.source == .external, !modes.isEmpty {
+            if !types.contains(r.type) { r.type = types[0] }
+            if !polarities(for: r.type).contains(r.polarity) { r.polarity = polarities(for: r.type)[0] }
+        }
+        return r
+    }
+}
+
+/// A trigger output pin of a camera with a trigger port: the level it puts out when it fires, how long after the
+/// trigger input it fires, and for how long. Times are in microseconds.
+public struct TriggerOutput: Equatable, Sendable {
+    public enum Pin: Int, CaseIterable, Identifiable, Sendable {
+        case a = 0, b = 1
+        public var id: Int { rawValue }
+        public var label: String { self == .a ? "A" : "B" }
+    }
+    public var pin = Pin.a
+    public var activeHigh = true
+    public var delay = 0, duration = 0           // a duration of 0 closes the pin
+    public init(pin: Pin = .a, activeHigh: Bool = true, delay: Int = 0, duration: Int = 0) {
+        self.pin = pin; self.activeHigh = activeHigh; self.delay = delay; self.duration = duration
+    }
+}
+
+/// The camera's general-purpose input/output lines. Bit n of `direction` is line n; a set bit is an output.
+public struct GpioState: Equatable, Sendable {
+    public var lines = 0
+    public var direction = 0
+    public var values = 0
+    public init(lines: Int = 0, direction: Int = 0, values: Int = 0) { self.lines = lines; self.direction = direction; self.values = values }
 }
 
 public enum FrameKind: String, CaseIterable, Identifiable, Sendable {
@@ -180,6 +275,8 @@ public struct Frame: Sendable {
     public var mirrorX = false, mirrorY = false
     /// Electrons per count the SDK reports at the gain of this frame (ZWO cameras).
     public var egain: Double?
+    /// How the exposure was started, when it waited for a trigger ("external, rising edge"); nil for a software start.
+    public var trigger: String?
     /// The values as real numbers, when processing has made them fractional (background removal);
     /// `pixels` then holds the same values rounded, for statistics and measurement.
     public var real: [Float]?
@@ -239,6 +336,17 @@ public protocol CameraBackend: AnyObject {
     /// The next frame of a live stream, or nil when none arrived within `timeout` seconds.
     func nextFrame(timeout: Double) throws -> Frame?
     func stopLive()
+    /// Sets what starts the next exposures. Throws for a source the camera does not have.
+    func setTrigger(_ t: TriggerSetup) throws
+    /// Starts an exposure that waits for a manual trigger (`TriggerSource.manual`).
+    func sendSoftTrigger() throws
+    func setTriggerOutput(_ o: TriggerOutput) throws
+    /// Selects the pixel depth of the frames the camera sends (8 or 16), for cameras whose capabilities list both.
+    func setBitDepth(_ bits: Int) throws
+    /// The general-purpose I/O lines, or nil when the camera has none.
+    func gpioState() throws -> GpioState?
+    func setGpioDirection(_ mask: Int) throws
+    func setGpioValues(_ mask: Int) throws
     /// Frames lost in the current stream (the camera or the USB link could not keep up); 0 when not known.
     var droppedFrames: Int { get }
     /// Thread-safe. May be called from any thread while another call on this camera is running on its queue.
@@ -282,6 +390,13 @@ public extension CameraBackend {
     func startLive(exposure: Double, bin: Int, subframe: Subframe?) throws { throw CameraError("this camera does not stream") }
     func nextFrame(timeout: Double) throws -> Frame? { nil }
     func stopLive() {}
+    func setTrigger(_ t: TriggerSetup) throws { if t.source != .software { throw CameraError("this camera has no external trigger") } }
+    func sendSoftTrigger() throws { throw CameraError("this camera has no software trigger") }
+    func setTriggerOutput(_ o: TriggerOutput) throws { throw CameraError("this camera has no trigger output") }
+    func setBitDepth(_ bits: Int) throws { if bits != 16 { throw CameraError("this camera sends 16-bit frames only") } }
+    func gpioState() throws -> GpioState? { nil }
+    func setGpioDirection(_ mask: Int) throws { throw CameraError("this camera has no GPIO lines") }
+    func setGpioValues(_ mask: Int) throws { throw CameraError("this camera has no GPIO lines") }
 }
 
 /// What the Chameleon (Aravis) cameras can do, read once at connection.
@@ -372,6 +487,12 @@ public final class AtikSDKCamera: CameraBackend {
     private var expStart = Date(), expKind = FrameKind.light, expLength = 0.0
     private var sdkMaxBin = 1, expBin = 1, softBin = 1
     private let canceled = CancelFlag()
+    // 8-bit download (flag 256), the external trigger (flag 2) and GPIO (flag 64). The SDK has no getter for the
+    // GPIO direction, so the app keeps what it last set.
+    var eightBit = false
+    private var trigger = TriggerSetup(), armed = false, sdkTriggerOn = false
+    private var exposureTrigger: String?
+    var gpioDirection = 0
 
     public func cancel() { canceled.set() }
 
@@ -524,8 +645,42 @@ public final class AtikSDKCamera: CameraBackend {
         let dm = ArtemisSetDarkMode(h, kind.closed)
         if dm != 0 && dm != 5 { try check(dm, "dark mode") }
         expStart = Date(); expKind = kind; expLength = exposure
-        try check(ArtemisStartExposure(h, Float(max(exposure, 0.0001))), "start exposure")
+        // The SDK has one external trigger. A manual trigger is not offered: the camera has no software trigger.
+        let wait = trigger.source == .external && cameraFlags & 2 != 0
+        if wait != sdkTriggerOn { try check(ArtemisTriggeredExposure(h, wait), "trigger mode"); sdkTriggerOn = wait }
+        armed = wait
+        exposureTrigger = wait ? trigger.summary : nil
+        do { try check(ArtemisStartExposure(h, Float(max(exposure, 0.0001))), "start exposure") }
+        catch { armed = false; if sdkTriggerOn { _ = ArtemisTriggeredExposure(h, false); sdkTriggerOn = false }; throw error }
     }
+
+    public func setTrigger(_ t: TriggerSetup) throws {
+        guard t.source != .manual else { throw CameraError("this camera has no software trigger") }
+        guard t.source == .software || cameraFlags & 2 != 0 else { throw CameraError("this camera has no external trigger input") }
+        trigger = t
+    }
+
+    /// Selects 8-bit or 16-bit frames (the camera's flag for 8-bit download, 256, says whether it can).
+    public func setBitDepth(_ bits: Int) throws {
+        guard bits == 8 || bits == 16 else { throw CameraError("\(bits)-bit frames are not available") }
+        guard bits == 16 || cameraFlags & 256 != 0 else { throw CameraError("this camera has no 8-bit mode") }
+        try check(ArtemisEightBitMode(try h(), bits == 8), "8-bit mode")
+        eightBit = bits == 8
+    }
+
+    public func gpioState() throws -> GpioState? {
+        guard cameraFlags & 64 != 0 else { return nil }
+        var n: Int32 = 0, v: Int32 = 0
+        try check(ArtemisGetGpioInformation(try h(), &n, &v), "GPIO")
+        return n > 0 ? GpioState(lines: Int(n), direction: gpioDirection, values: Int(v)) : nil
+    }
+
+    public func setGpioDirection(_ mask: Int) throws {
+        try check(ArtemisSetGpioDirection(try h(), Int32(mask)), "GPIO direction")
+        gpioDirection = mask
+    }
+
+    public func setGpioValues(_ mask: Int) throws { try check(ArtemisSetGpioValues(try h(), Int32(mask)), "GPIO values") }
 
     public func poll() -> ExposureProgress {
         guard let h = handle else { return ExposureProgress(phase: .error) }
@@ -539,11 +694,20 @@ public final class AtikSDKCamera: CameraBackend {
         case 5: phase = .flushing
         default: phase = .error
         }
-        return ExposureProgress(ready: ArtemisImageReady(h) != 0, phase: phase,
-                                remaining: Double(ArtemisExposureTimeRemaining(h)), download: Int(ArtemisDownloadPercent(h)))
+        let ready = ArtemisImageReady(h) != 0
+        // Armed, the camera is idle or waiting until the trigger arrives, then it exposes.
+        let waiting = armed && !ready && (phase == .idle || phase == .waiting) && !canceled.isSet
+        return ExposureProgress(ready: ready, phase: phase,
+                                remaining: Double(ArtemisExposureTimeRemaining(h)), download: Int(ArtemisDownloadPercent(h)),
+                                awaitingTrigger: waiting)
     }
 
-    public func abort() { if let h = handle { _ = ArtemisAbortExposure(h) } }
+    public func abort() {
+        guard let h = handle else { return }
+        _ = ArtemisAbortExposure(h)
+        armed = false
+        if sdkTriggerOn { _ = ArtemisTriggeredExposure(h, false); sdkTriggerOn = false }
+    }
 
     public func finish() throws -> Frame {
         let h = try h()
@@ -552,7 +716,9 @@ public final class AtikSDKCamera: CameraBackend {
         try check(ArtemisGetImageData(h, &x, &y, &w, &ht, &bx, &by), "image data")
         guard let ptr = ArtemisImageBuffer(h), w > 0, ht > 0 else { throw CameraError("empty image buffer") }
         let n = Int(w) * Int(ht)
-        var pixels = Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt16.self), count: n))
+        // In 8-bit mode the buffer holds one byte per pixel. The counts stay 0 to 255 and the frame says so.
+        var pixels = eightBit ? UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self), count: n).map { UInt16($0) }
+                              : Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt16.self), count: n))
         var (fw, fh, fbx, fby) = (Int(w), Int(ht), Int(bx), Int(by))
         // An SDK that accepted a binning but sent the frame unbinned is binned here as well.
         let k = softBin > 1 ? softBin : (expBin > 1 && fbx <= 1 && fby <= 1 ? expBin : 1)
@@ -567,6 +733,9 @@ public final class AtikSDKCamera: CameraBackend {
         f.kind = expKind
         f.camera = properties
         f.setpoint = setpoint
+        if eightBit { f.bitDepth = 8; f.pixelFormat = "8-bit" }
+        f.trigger = exposureTrigger
+        armed = false
         return f
     }
 }

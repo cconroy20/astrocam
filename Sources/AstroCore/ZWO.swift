@@ -11,7 +11,30 @@ import CASI
 //
 // Units: exposure in microseconds in the SDK and seconds here; temperature in tenths of a degree C; target
 // temperature in whole degrees; cooler power in percent; ROI sizes and start positions in binned pixels.
-// Frames are RAW16, little-endian words. The SDK scales cameras with a 12-bit or 14-bit converter up to 16 bits.
+// Frames are RAW16 (little-endian words) or RAW8, as chosen; RAW8 counts stay 0 to 255 and the frame says so. The SDK scales cameras with a 12-bit or 14-bit converter up to 16 bits.
+
+/// One writable control from the SDK's table (ASIGetControlCaps) that the app does not handle by name. The options
+/// panel lists each with its range.
+public struct ZWOControl: Identifiable, Sendable {
+    public let type: Int
+    public let name: String, detail: String
+    public let min: Int, max: Int, def: Int
+    public var id: Int { type }
+    /// A 0/1 control: shown as a switch.
+    public var isSwitch: Bool { min == 0 && max == 1 }
+    /// A momentary action rather than a setting: the USB hub reset.
+    public var isAction: Bool { type == Int(ASI_USBHUB_RESET.c) }
+    /// A label for the controls the SDK names in a way that reads badly; else the SDK's own name.
+    public var label: String {
+        switch Int32(type) {
+        case ASI_FAN_ON.c: "Fan"
+        case ASI_FAN_ADJUST.c: "Fan speed"
+        case ASI_PWRLED_BRIGNT.c: "Power LED brightness"
+        case ASI_USBHUB_RESET.c: "USB hub"
+        default: name
+        }
+    }
+}
 
 public struct ZWOCaps: Sendable {
     public var exposureMin = 32e-6, exposureMax = 2000.0       // seconds
@@ -22,6 +45,11 @@ public struct ZWOCaps: Sendable {
     public var hasHighSpeed = false, hasHardwareBin = false, hasFlip = false, hasAntiDew = false
     public var hasCooler = false, targetMin = -40, targetMax = 30
     public var mechanicalShutter = false, color = false
+    /// Writable controls the app has no named setting for, in the SDK's order.
+    public var controls: [ZWOControl] = []
+    /// The pixel depths the camera sends: 16 always, 8 when the SDK lists RAW8.
+    public var bitDepths = [16]
+    public var trigger: TriggerCaps?
     /// ROI sizes in binned pixels must be multiples of these; the start position is kept even.
     public var widthIncrement = 8, heightIncrement = 2
     public init() {}
@@ -39,6 +67,8 @@ public struct ZWOState: Sendable {
     public var bandwidth = 100
     public var highSpeed = false, hardwareBin = false, antiDew = false
     public var flip = 0
+    /// Values of the controls in `ZWOCaps.controls`, by control type; read when the options panel asks.
+    public var controls: [Int: Int] = [:]
     public init() {}
 }
 
@@ -214,6 +244,10 @@ private func cString<T>(_ tuple: T) -> String {
 }
 
 public final class ZWOCamera: CameraBackend {
+    /// Controls with their own setting in the app; every other writable control goes in the generic list.
+    private static let named: Set<Int32> = [ASI_GAIN.c, ASI_EXPOSURE.c, ASI_OFFSET.c, ASI_BANDWIDTHOVERLOAD.c, ASI_TEMPERATURE.c,
+                                            ASI_FLIP.c, ASI_HARDWARE_BIN.c, ASI_HIGH_SPEED_MODE.c, ASI_COOLER_POWER_PERC.c,
+                                            ASI_TARGET_TEMP.c, ASI_COOLER_ON.c, ASI_ANTI_DEW_HEATER.c]
     private var id: Int32
     private var open = true
     public private(set) var properties = CameraProperties()
@@ -221,6 +255,12 @@ public final class ZWOCamera: CameraBackend {
     private var info = ASI_CAMERA_INFO()
     private var ranges: [Int32: (min: Int, max: Int, writable: Bool)] = [:]
     private var setpoint: Double?
+    // Pixel depth (8 or 16 bits), the trigger and the camera's mode, which ASISetCameraMode holds.
+    private var bits = 16
+    private var trigger = TriggerSetup()
+    private var cameraMode = ASI_MODE_NORMAL.rawValue
+    private var triggerFired = false
+    private var exposureTrigger: String?
     private var presetValues: [GainMode: (gain: Int, offset: Int)] = [:]
     private let openedAt = Date()
     // The exposure under way.
@@ -279,6 +319,11 @@ public final class ZWOCamera: CameraBackend {
         return ASIGetControlValue(id, type.c, &v, &a) == 0 ? Int(v) : nil
     }
 
+    private func ctlRaw(_ type: Int32) -> Int? {
+        var v = 0, a: Int32 = 0
+        return ASIGetControlValue(id, type, &v, &a) == 0 ? Int(v) : nil
+    }
+
     private func setCtl(_ type: ASI_CONTROL_TYPE, _ v: Int, _ what: String) throws {
         try zcheck(ASISetControlValue(id, type.c, v, 0), what)
     }
@@ -286,11 +331,16 @@ public final class ZWOCamera: CameraBackend {
     /// Reads the control table, switches every automatic control off and sets the full frame in RAW16.
     private func configure() throws {
         var n: Int32 = 0
+        var generic: [ZWOControl] = []
         try zcheck(ASIGetNumOfControls(id, &n), "controls")
         for k in 0..<n {
             var cc = ASI_CONTROL_CAPS()
             guard ASIGetControlCaps(id, k, &cc) == 0 else { continue }
             ranges[cc.ControlType.c] = (Int(cc.MinValue), Int(cc.MaxValue), cc.IsWritable.rawValue == 1)
+            if cc.IsWritable.rawValue == 1, !Self.named.contains(cc.ControlType.c) {
+                generic.append(ZWOControl(type: Int(cc.ControlType.c), name: cString(cc.Name), detail: cString(cc.Description),
+                                          min: Int(cc.MinValue), max: Int(cc.MaxValue), def: Int(cc.DefaultValue)))
+            }
         }
         func has(_ t: ASI_CONTROL_TYPE) -> Bool { ranges[t.c] != nil }
         var z = ZWOCaps()
@@ -306,6 +356,11 @@ public final class ZWOCamera: CameraBackend {
         if let t = ranges[ASI_TARGET_TEMP.c] { z.targetMin = t.min; z.targetMax = t.max }
         z.mechanicalShutter = info.MechanicalShutter.rawValue == 1
         z.color = info.IsColorCam.rawValue == 1
+        z.controls = generic
+        let formats = Mirror(reflecting: info.SupportedVideoFormat).children.compactMap { $0.value as? ASI_IMG_TYPE }
+            .prefix(while: { $0.rawValue != ASI_IMG_END.rawValue }).map(\.rawValue)
+        if formats.contains(ASI_IMG_RAW8.rawValue), formats.contains(ASI_IMG_RAW16.rawValue) { z.bitDepths = [16, 8] }
+        z.trigger = triggerCaps()
         zcaps = z
         // Automatic exposure and gain stay off: the values asked for are the values used.
         for t in [ASI_GAIN, ASI_EXPOSURE, ASI_BANDWIDTHOVERLOAD] where has(t) {
@@ -314,11 +369,113 @@ public final class ZWOCamera: CameraBackend {
         var hdr = 0, unity = 0, rnGain = 0, rn = 0
         var a: Int32 = 0, b: Int32 = 0, c: Int32 = 0, d: Int32 = 0
         if ASIGetGainOffset(id, &a, &b, &c, &d) == 0 { hdr = Int(a); unity = Int(b); rnGain = Int(c); rn = Int(d) }
-        _ = unity
         presetValues = [.low: (z.gainMin, hdr), .high: (rnGain, rn)]
+        if let u = unityGain(offset: unity, range: z.gainMin...z.gainMax) { presetValues[.medium] = u }
         liveROI = (0, 0, properties.width, properties.height, 1)
         try zcheck(ASISetROIFormat(id, Int32(properties.width), Int32(properties.height), 1, ASI_IMG_RAW16.rawValue), "image format")
         _ = ASISetStartPos(id, 0, 0)
+    }
+
+    // MARK: - Pixel depth and triggers
+
+    public func setBitDepth(_ b: Int) throws {
+        guard zcaps.bitDepths.contains(b) else { throw CameraError(b == 8 ? "this camera has no RAW8 mode" : "\(b)-bit frames are not available") }
+        bits = b      // the next exposure or stream sets the format with its region
+    }
+
+    private var imageType: Int32 { bits == 8 ? ASI_IMG_RAW8.rawValue : ASI_IMG_RAW16.rawValue }
+
+    /// The modes the camera lists (ASIGetCameraSupportMode), as trigger capabilities. Nil for a camera without a trigger port.
+    private func triggerCaps() -> TriggerCaps? {
+        guard info.IsTriggerCam.rawValue == 1 else { return nil }
+        var m = ASI_SUPPORTED_MODE()
+        guard ASIGetCameraSupportMode(id, &m) == 0 else { return nil }
+        var t = TriggerCaps()
+        t.output = true
+        let modes = Mirror(reflecting: m.SupportedCameraMode).children.compactMap { $0.value as? ASI_CAMERA_MODE }
+            .prefix(while: { $0.rawValue != ASI_MODE_END.rawValue }).map(\.rawValue)
+        for r in modes {
+            switch r {
+            case ASI_MODE_TRIG_SOFT_EDGE.rawValue: t.manual = true
+            case ASI_MODE_TRIG_RISE_EDGE.rawValue: t.external = true; t.modes.append((.edge, .high))
+            case ASI_MODE_TRIG_FALL_EDGE.rawValue: t.external = true; t.modes.append((.edge, .low))
+            case ASI_MODE_TRIG_HIGH_LEVEL.rawValue: t.external = true; t.modes.append((.level, .high))
+            case ASI_MODE_TRIG_LOW_LEVEL.rawValue: t.external = true; t.modes.append((.level, .low))
+            default: break
+            }
+        }
+        return t
+    }
+
+    private func mode(for t: TriggerSetup) -> ASI_CAMERA_MODE {
+        switch t.source {
+        case .software: return ASI_MODE_NORMAL
+        case .manual: return ASI_MODE_TRIG_SOFT_EDGE
+        case .external:
+            switch (t.type, t.polarity) {
+            case (.edge, .high): return ASI_MODE_TRIG_RISE_EDGE
+            case (.edge, .low): return ASI_MODE_TRIG_FALL_EDGE
+            case (.level, .high): return ASI_MODE_TRIG_HIGH_LEVEL
+            case (.level, .low): return ASI_MODE_TRIG_LOW_LEVEL
+            }
+        }
+    }
+
+    /// Puts the camera in the mode for `t`; the SDK needs capture stopped, so call it before a start.
+    private func applyMode(_ t: TriggerSetup) throws {
+        guard zcaps.trigger != nil else { return }
+        let m = mode(for: t)
+        if m.rawValue == cameraMode { return }
+        try zcheck(ASISetCameraMode(id, m), "trigger mode")
+        cameraMode = m.rawValue
+    }
+
+    public func setTrigger(_ t: TriggerSetup) throws {
+        guard let c = zcaps.trigger else {
+            if t.source == .software { return }
+            throw CameraError("this camera has no trigger input")
+        }
+        guard c.sources.contains(t.source) else { throw CameraError("this camera does not take a \(t.source.label.lowercased()) trigger") }
+        if t.source == .external, !c.modes.contains(where: { $0.type == t.type && $0.polarity == t.polarity }) {
+            throw CameraError("this camera does not take a \(t.polarity.label(t.type).lowercased()) \(t.type.rawValue) trigger")
+        }
+        trigger = t
+    }
+
+    public func sendSoftTrigger() throws {
+        guard open else { throw CameraError("camera not connected") }
+        guard trigger.source == .manual else { throw CameraError("the camera is not waiting for a button trigger") }
+        try zcheck(ASISendSoftTrigger(id, 1), "software trigger")
+        triggerFired = true
+        expStart = Date()
+    }
+
+    public func setTriggerOutput(_ o: TriggerOutput) throws {
+        guard open else { throw CameraError("camera not connected") }
+        guard zcaps.trigger?.output == true else { throw CameraError("this camera has no trigger output") }
+        let pin = o.pin == .a ? ASI_TRIG_OUTPUT_PINA : ASI_TRIG_OUTPUT_PINB
+        let lim = 2_000_000_000
+        try zcheck(ASISetTriggerOutputIOConf(id, pin, o.activeHigh ? 1 : 0, min(max(o.delay, 0), lim), min(max(o.duration, 0), lim)), "trigger output")
+    }
+
+    /// The gain at which the SDK's electrons per ADU reach 1, and the SDK's offset for it, or nil when there is none
+    /// in the camera's gain range. Electrons per ADU fall by a factor 10 for each 200 gain steps (0.1 dB each), so the
+    /// reading at the current gain gives a candidate. The camera is set to the candidate and asked again, and the
+    /// candidate stands only if the SDK then reports 1 within 10 percent. The gain is put back afterward.
+    private func unityGain(offset: Int, range: ClosedRange<Int>) -> (gain: Int, offset: Int)? {
+        guard range.upperBound > range.lowerBound, let g0 = ctl(ASI_GAIN) else { return nil }
+        func eadu() -> Double? {
+            var p = ASI_CAMERA_INFO()
+            return ASIGetCameraPropertyByID(id, &p) == 0 && p.ElecPerADU > 0 ? Double(p.ElecPerADU) : nil
+        }
+        guard let e0 = eadu() else { return nil }
+        let u = g0 + Int((200 * log10(e0)).rounded())
+        guard range.contains(u) else { return nil }
+        _ = ASISetControlValue(id, ASI_GAIN.c, u, 0)
+        let e = eadu()
+        _ = ASISetControlValue(id, ASI_GAIN.c, g0, 0)
+        guard let e, abs(e - 1) < 0.1 else { return nil }
+        return (u, offset)
     }
 
     private func gettingTemperature() -> Double? {
@@ -407,6 +564,7 @@ public final class ZWOCamera: CameraBackend {
                           offset: o, offsetMin: zcaps.offsetMin, offsetMax: zcaps.offsetMax)
         s.presets = presetValues
         s.labels = [.low: "Highest DR", .high: "Lowest read noise"]
+        if presetValues[.medium] != nil { s.labels[.medium] = "Unity gain" }
         if let m = presetValues.first(where: { $0.value.gain == g && $0.value.offset == o })?.key { s.mode = m }
         return s
     }
@@ -433,11 +591,14 @@ public final class ZWOCamera: CameraBackend {
         c.color = zcaps.color
         c.hasCooling = zcaps.hasCooler; c.hasPresets = true; c.hasReadoutSpeed = false; c.hasAdvanced = false
         c.zwo = zcaps
+        c.trigger = zcaps.trigger
+        c.bitDepths = zcaps.bitDepths
         return c
     }
 
-    private func advancedState() -> ZWOState {
+    private func advancedState(controls: Bool = false) -> ZWOState {
         var z = ZWOState()
+        if controls { for c in zcaps.controls { if let v = ctlRaw(Int32(c.type)) { z.controls[c.type] = v } } }
         z.bandwidth = ctl(ASI_BANDWIDTHOVERLOAD) ?? 100
         z.highSpeed = (ctl(ASI_HIGH_SPEED_MODE) ?? 0) != 0
         z.hardwareBin = (ctl(ASI_HARDWARE_BIN) ?? 0) != 0
@@ -448,7 +609,7 @@ public final class ZWOCamera: CameraBackend {
 
     public func advanced() -> AdvancedState {
         var s = AdvancedState()
-        s.zwo = advancedState()
+        s.zwo = advancedState(controls: true)
         return s
     }
 
@@ -462,6 +623,9 @@ public final class ZWOCamera: CameraBackend {
         case .zwoHardwareBin(let on): try setCtl(ASI_HARDWARE_BIN, on ? 1 : 0, "hardware binning")
         case .zwoFlip(let v): try setCtl(ASI_FLIP, min(max(v, 0), 3), "flip")
         case .zwoAntiDew(let on): try setCtl(ASI_ANTI_DEW_HEATER, on ? 1 : 0, "anti-dew heater")
+        case .zwoControl(let t, let v):
+            guard let c = zcaps.controls.first(where: { $0.type == t }) else { throw CameraError("this camera has no such control") }
+            try zcheck(ASISetControlValue(id, Int32(t), min(max(v, c.min), c.max), 0), c.label.lowercased())
         default: throw CameraError("not available on this camera")
         }
     }
@@ -477,7 +641,7 @@ public final class ZWOCamera: CameraBackend {
         // A full frame is the largest size the camera takes at this bin, rounded down to its multiples.
         let wb = subframe == nil ? properties.width / b / zcaps.widthIncrement * zcaps.widthIncrement : s.width / b
         let hb = subframe == nil ? properties.height / b / zcaps.heightIncrement * zcaps.heightIncrement : s.height / b
-        try zcheck(ASISetROIFormat(id, Int32(wb), Int32(hb), Int32(b), ASI_IMG_RAW16.rawValue), "image format")
+        try zcheck(ASISetROIFormat(id, Int32(wb), Int32(hb), Int32(b), imageType), "image format")
         let x = subframe == nil ? 0 : s.x / b, y = subframe == nil ? 0 : s.y / b
         try zcheck(ASISetStartPos(id, Int32(x), Int32(y)), "start position")
         return (x * b, y * b, wb, hb, b)
@@ -497,6 +661,9 @@ public final class ZWOCamera: CameraBackend {
             Thread.sleep(forTimeInterval: 0.05); waited += 1
         }
         if isCanceled { throw CameraError("canceled") }
+        try applyMode(trigger)
+        triggerFired = false
+        exposureTrigger = trigger.source == .software ? nil : trigger.summary
         expROI = try setROI(bin: bin, subframe: subframe)
         let us = min(max(Int((exposure * 1e6).rounded()), Int(zcaps.exposureMin * 1e6)), Int(zcaps.exposureMax * 1e6))
         try setCtl(ASI_EXPOSURE, us, "exposure")
@@ -513,7 +680,13 @@ public final class ZWOCamera: CameraBackend {
         guard ASIGetExpStatus(id, &st) == 0 else { return ExposureProgress(phase: .error) }
         let left = max(0, expLength - Date().timeIntervalSince(expStart))
         switch st {
-        case ASI_EXP_WORKING: return ExposureProgress(phase: left > 0 ? .exposing : .downloading, remaining: left)
+        case ASI_EXP_WORKING:
+            // Armed for a trigger, the SDK says only that the exposure is working. An external trigger is not
+            // reported, so the wait lasts until the frame is ready; a button trigger is known when it is sent.
+            if trigger.source == .external || (trigger.source == .manual && !triggerFired) {
+                return ExposureProgress(phase: .waiting, awaitingTrigger: true)
+            }
+            return ExposureProgress(phase: left > 0 ? .exposing : .downloading, remaining: left)
         case ASI_EXP_SUCCESS: return ExposureProgress(ready: true, phase: .downloading, download: 100)
         case ASI_EXP_FAILED: return ExposureProgress(phase: .error)
         default: return ExposureProgress(phase: .idle)
@@ -527,9 +700,18 @@ public final class ZWOCamera: CameraBackend {
         if isCanceled { throw CameraError("canceled") }
         let r = expROI
         var pixels = [UInt16](repeating: 0, count: r.w * r.h)
-        let code = pixels.withUnsafeMutableBytes { ASIGetDataAfterExp(id, $0.baseAddress!.assumingMemoryBound(to: UInt8.self), $0.count) }
-        try zcheck(code, "image data")
-        return makeFrame(pixels, roi: r, start: expStart, exposure: expLength, kind: expKind)
+        if bits == 8 {
+            var raw = [UInt8](repeating: 0, count: r.w * r.h)
+            let code = raw.withUnsafeMutableBytes { ASIGetDataAfterExp(id, $0.baseAddress!.assumingMemoryBound(to: UInt8.self), $0.count) }
+            try zcheck(code, "image data")
+            for i in raw.indices { pixels[i] = UInt16(raw[i]) }
+        } else {
+            let code = pixels.withUnsafeMutableBytes { ASIGetDataAfterExp(id, $0.baseAddress!.assumingMemoryBound(to: UInt8.self), $0.count) }
+            try zcheck(code, "image data")
+        }
+        var f = makeFrame(pixels, roi: r, start: expStart, exposure: expLength, kind: expKind)
+        f.trigger = exposureTrigger
+        return f
     }
 
     /// Reads temperature, cooler state, gain, offset and electrons per count at most once a second; a change of gain,
@@ -554,8 +736,8 @@ public final class ZWOCamera: CameraBackend {
         f.start = start
         f.kind = kind
         f.camera = properties
-        f.bitDepth = 16
-        f.pixelFormat = "RAW16"
+        f.bitDepth = bits
+        f.pixelFormat = bits == 8 ? "RAW8" : "RAW16"
         refreshTelemetry()
         f.temperature = telemetry.temperature
         f.setpoint = telemetry.coolerOn ? setpoint : nil
@@ -574,6 +756,7 @@ public final class ZWOCamera: CameraBackend {
         setCanceled(false)
         stopLive()
         _ = ASIStopExposure(id)
+        try applyMode(TriggerSetup())
         liveROI = try setROI(bin: bin, subframe: subframe)
         _ = try setLiveExposure(exposure)
         liveSettleAt = .distantPast
@@ -596,7 +779,7 @@ public final class ZWOCamera: CameraBackend {
         try setCtl(ASI_EXPOSURE, us, "exposure")
         liveExposure = Double(ctl(ASI_EXPOSURE) ?? us) * 1e-6
         if live, liveExposure != old {
-            var readout = Double(liveROI.w * liveROI.h * 2) / 60e6
+            var readout = Double(liveROI.w * liveROI.h * (bits == 8 ? 1 : 2)) / 60e6
             if liveMarks.count >= 2 {
                 let gaps = zip(liveMarks.dropFirst(), liveMarks).map { $0.timeIntervalSince($1) }
                 if let m = gaps.min(), m > 0 { readout = min(readout, m) }
@@ -610,20 +793,29 @@ public final class ZWOCamera: CameraBackend {
     public func nextFrame(timeout: Double) throws -> Frame? {
         guard live else { throw CameraError("the live stream is not running") }
         if isCanceled { Thread.sleep(forTimeInterval: 0.02); return nil }
-        let count = liveROI.w * liveROI.h, size = count * 2
+        let count = liveROI.w * liveROI.h, size = count * (bits == 8 ? 1 : 2)
         // The wait is cut into slices so that cancel() is heard within a quarter second. One allocation receives the
         // frame; the SDK writes straight into it.
         var code = Int32(ASI_ERROR_TIMEOUT.rawValue)
         let deadline = Date().addingTimeInterval(max(timeout, 0.001))
-        let pixels = [UInt16](unsafeUninitializedCapacity: count) { buf, n in
-            n = 0
-            let raw = UnsafeMutableRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self)
+        func read(_ raw: UnsafeMutablePointer<UInt8>) {
             while true {
                 let ms = Int32(max(1, min(250, deadline.timeIntervalSinceNow * 1000)))
                 code = ASIGetVideoData(id, raw, size, ms)
                 if code != Int32(ASI_ERROR_TIMEOUT.rawValue) || isCanceled || Date() >= deadline { break }
             }
-            if code == 0 { n = count }
+        }
+        var pixels: [UInt16]
+        if bits == 8 {
+            var bytes = [UInt8](repeating: 0, count: count)
+            bytes.withUnsafeMutableBufferPointer { read($0.baseAddress!) }
+            pixels = code == 0 ? bytes.map { UInt16($0) } : []
+        } else {
+            pixels = [UInt16](unsafeUninitializedCapacity: count) { buf, n in
+                n = 0
+                read(UnsafeMutableRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self))
+                if code == 0 { n = count }
+            }
         }
         if code == Int32(ASI_ERROR_TIMEOUT.rawValue) { return nil }
         if code == Int32(ASI_ERROR_CAMERA_REMOVED.rawValue) || code == Int32(ASI_ERROR_CAMERA_CLOSED.rawValue) { throw CameraError("the camera stopped answering") }
