@@ -92,16 +92,27 @@ The backend has never run on a camera. Start with `astrocheck info` and read the
 
 ## mvBlueCOUGAR-X (GigE Vision)
 
-Not yet run on the camera. The code was checked against Aravis's fake GigE camera only.
+An mvBlueCOUGAR-X102kG (serial GX030417, firmware 2.35.2054.0) ran on 2026-12-31 on a direct cable to a USB gigabit adapter. The camera holds a persistent IP of 192.168.1.28. The Mac's adapter was set by hand to 192.168.1.100 with mask 255.255.255.0.
 
-- With the network setting off, no Local Network prompt appears at launch. Turn it on: the prompt appears once, and the camera's tab opens.
-- Connect by IP address with the setting off. Try an address on another subnet: the tab explains the subnet mismatch.
-- `astrocheck info` with `ASTRO_NETWORK=1`: the packet size, the pixel formats (Mono8, Mono10, Mono12, Mono12Packed, Mono16), the black level unit, the stored settings and the temperature. Compare with wxPropView.
-- Packet size with a standard MTU and with MTU 9000. Run `astrocheck live 0.01 300` on each and watch the resent and missing counts and the frame rate.
-- A single exposure, the software-triggered exposure at 1 ms, 100 ms and 5 s, and a 5 s exposure canceled at 1 s. The frame's exposure time matches the request.
-- Do the chunk values (ExposureTime, Gain) match the read-back values? `ASTRO_DEBUG=1` prints dropped frames, and a "trusting the frames" warning means they do not.
-- The unit and range of the gain and the black level, the pixel size (the sensor's datasheet value goes in `Aravis.swift` if the camera reports none), and whether binning needs equal x and y.
-- Pull the Ethernet cable during a loop: the tab shows a hollow dot within a few seconds, and reconnects when the cable is back.
+Results:
+
+- Aravis discovery found the camera while the Mac's adapter was still on a self-assigned 169.254.x.x address. Control timed out until the adapter had an address on the camera's subnet.
+- The first connection after launch failed once with "Can't connect to device". The second attempt opened the tab.
+- `astrocheck info` reports 1600 x 1104 pixels of 9.0 µm, exposure 10 µs to 20 s, gain 0 to 48 dB, the formats Mono8, Mono10, Mono12, Mono12p, Mono12Packed and Mono16, five stored settings and the sensor temperature.
+- With chunk data on, the camera sends the older GigE Vision chunk layout (payload type 0x4) by default. Aravis takes no image from that layout. Exposures failed with "empty frame". Since 2dc4c09 Astrocam sets the extended-chunk bit at connection. Aravis's chunk parser cannot read this camera's ChunkExposureTime ("No device set"). Astrocam therefore uses the frame status and drops one frame after a setting change.
+- Single exposures and live view work in the app and in `astrocheck`. Live view runs at 49 frames/s with 1500-byte packets. `astrocheck exptest` passes at 5, 20 and 50 ms. Mono12 and Mono16 frames arrive whole.
+- Automatic packet-size negotiation gave 576 bytes on one connection and 1500 bytes on a later one. At 576 bytes the first second of full-rate streaming lost most frames. Packets of 8000 bytes fail with the adapter's MTU of 1500.
+- Pulling the Ethernet cable with the tab open: the tab reports the lost camera without a hang. The tab reconnects by itself when the cable is back.
+
+Still to run:
+
+- With the network setting off, no Local Network prompt appears at launch. Turn the setting on: the prompt appears once, and the camera's tab opens.
+- Connect by IP address to an address on another subnet: the tab explains the subnet mismatch.
+- Packet size with MTU 9000 on the adapter. Run `astrocheck live 0.01 300` and watch the resent and missing counts and the frame rate.
+- The software-triggered exposure at 1 ms, 100 ms and 5 s, and a 5 s exposure canceled at 1 s.
+- A change of exposure or gain during live view drops one frame. The next frame shows the new setting.
+- The unit and range of the gain and the black level, and whether binning needs equal x and y.
+- Region, binning, stored settings and triggers.
 
 ## Aravis triggers, output line and features (2026-12-30 changes, checked against the fake camera and the simulator only)
 

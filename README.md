@@ -177,7 +177,7 @@ For checking the layout the app has a snapshot hook: `ASTRO_SNAPSHOT=out.png` dr
 - The ZWO path was run with one camera. Two ZWO cameras, and hot-plugging one while another is open, were not tried. The SDK's camera index can change when the list changes, which the app handles by matching serial numbers when it opens a camera.
 - The Moravian backend has not run on a camera. See `HARDWARE_TESTS.md`.
 - The Atik camera was run open to room light, which saturates the whole sensor. A frame of a real scene through the Atik has not been checked in this app.
-- Hardware triggers on Aravis cameras (Chameleon and GigE Vision) were run only against Aravis's fake camera, which has one input line and one edge. Level triggers, the output line and the listed features have not run on a camera. Color cameras give raw Bayer data, with no debayering in the app. On the mvBlueCOUGAR-X, binning, regions, stored settings, triggers and unplugging have not been checked.
+- Hardware triggers on Aravis cameras (Chameleon and GigE Vision) were run only against Aravis's fake camera, which has one input line and one edge. Level triggers, the output line and the listed features have not run on a camera. Color cameras give raw Bayer data, with no debayering in the app. On the mvBlueCOUGAR-X, binning, regions, stored settings and triggers have not been checked.
 - Background removal treats 65535 as saturated, so on 8-bit and 12-bit frames it does not keep saturated pixels at full scale.
 - The app is not signed, so the first launch needs the steps under Install for collaborators.
 - The app has not been run on macOS 14 or 15. The minimum versions in the binaries say it should run on 14, and ZWO cameras should need 15 at most.
