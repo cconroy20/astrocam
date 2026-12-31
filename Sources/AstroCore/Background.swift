@@ -232,6 +232,8 @@ public enum Background {
         let blk = 8, w = f.width, h = f.height
         let bw = (w + blk - 1) / blk, bh = (h + blk - 1) / blk
         var r = [Double](repeating: 0, count: bw * bh)
+        f.pixels.withUnsafeBufferPointer { px in
+        let base = px.baseAddress!
         r.withUnsafeMutableBufferPointer { rp in
             let out = rp.baseAddress!
             DispatchQueue.concurrentPerform(iterations: bh) { by in
@@ -240,14 +242,29 @@ public enum Background {
                 let ty = Swift.min(Swift.max(gy - Double(j0), 0), 1)
                 var vals = [UInt16]()
                 vals.reserveCapacity(blk * blk)
+                let scratch = UnsafeMutablePointer<UInt16>.allocate(capacity: blk * blk)
+                defer { scratch.deallocate() }
                 for bx in 0..<bw {
                     // The block's median: hot pixels and cosmic-ray hits, which are single pixels, do not move it.
-                    vals.removeAll(keepingCapacity: true)
-                    for y in (by * blk)..<Swift.min(h, by * blk + blk) {
-                        for x in (bx * blk)..<Swift.min(w, bx * blk + blk) { vals.append(f.pixels[y * w + x]) }
+                    // A full block is copied row by row into a scratch buffer and sorted there; the blocks at the
+                    // right and bottom edges, which are smaller, take the general path.
+                    let med: Double
+                    if bx * blk + blk <= w && by * blk + blk <= h {
+                        for r in 0..<blk {
+                            let src = base + (by * blk + r) * w + bx * blk
+                            (scratch + r * blk).update(from: src, count: blk)
+                        }
+                        var sb = UnsafeMutableBufferPointer(start: scratch, count: blk * blk)
+                        sb.sort()
+                        med = Double(scratch[blk * blk / 2])
+                    } else {
+                        vals.removeAll(keepingCapacity: true)
+                        for y in (by * blk)..<Swift.min(h, by * blk + blk) {
+                            for x in (bx * blk)..<Swift.min(w, bx * blk + blk) { vals.append(f.pixels[y * w + x]) }
+                        }
+                        vals.sort()
+                        med = Double(vals[vals.count / 2])
                     }
-                    vals.sort()
-                    let med = Double(vals[vals.count / 2])
                     let gx = (Double(bx * blk) + Double(blk) / 2) / Double(w) * Double(nx) - 0.5
                     let i0 = Swift.min(Swift.max(Int(floor(gx)), 0), nx - 1), i1 = Swift.min(i0 + 1, nx - 1)
                     let tx = Swift.min(Swift.max(gx - Double(i0), 0), 1)
@@ -256,6 +273,7 @@ public enum Background {
                     out[by * bw + bx] = med - (a * (1 - ty) + c * ty)
                 }
             }
+        }
         }
         // The noise of a block median is about 1.25σ / 8; of the mean of nine block medians, a third of that.
         let s1 = 1.25 * sigma / Double(blk), s3 = s1 / 3

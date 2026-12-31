@@ -124,6 +124,10 @@ public final class SimulatedCamera: CameraBackend {
     public init() {
         Self.openLock.lock(); Self.opened += 1; Self.openLock.unlock()
         properties.maxBin = Self.simMaxBin
+        // Test hook: ASTRO_SIM_SIZE=9576x6388 makes the sensor that size (for timing 61 MP frames).
+        if let t = ProcessInfo.processInfo.environment["ASTRO_SIM_SIZE"]?.split(separator: "x").compactMap({ Int($0) }), t.count == 2, t[0] >= 64, t[1] >= 64 {
+            properties.width = t[0]; properties.height = t[1]
+        }
         var r = FastRandom(s: 12345)
         let w = Double(properties.width), h = Double(properties.height)
         for _ in 0..<1200 {

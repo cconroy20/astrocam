@@ -181,6 +181,7 @@ final class CameraModel: ObservableObject {
     @Published var bgShowModel = false { didSet { reprocess() } }
     /// The last estimate's numbers, without its pixel map.
     @Published private(set) var bgSummary: BackgroundEstimate?
+    private let bgTracker = BackgroundTracker()
     @Published private(set) var display: DisplayImage?
     @Published private(set) var stats: Stats?
     @Published var autoLevels: AutoLevels = .zscale {
@@ -1218,13 +1219,13 @@ final class CameraModel: ObservableObject {
         processPending = false
         processingBackground = bgModel != .off
         let serial = rawSerial
-        let model = bgModel, box = Int(bgBox), filter = bgFilter, showModel = bgShowModel
+        let model = bgModel, box = Int(bgBox), filter = bgFilter, showModel = bgShowModel, tracker = bgTracker
         processQueue.async {
             // With background removal off only the statistics are measured, so the main thread never waits on them.
             var est: BackgroundEstimate?
             let out: Frame
             if model == .off { out = raw } else {
-                var e = Background.estimate(raw, model: model, box: box, filter: filter)
+                var e = tracker.estimate(raw, model: model, box: box, filter: filter)
                 out = showModel ? Background.modelFrame(raw, e) : Background.subtract(raw, e)
                 e.map = []
                 est = e
