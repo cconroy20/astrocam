@@ -14,11 +14,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// With a cooler on, asks whether to warm the sensors before quitting. A sudden stop from deep cooling
     /// is hard on the sensor, so warming is the default.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        MainActor.assumeIsolated {
+        // Closing runs off the main thread, so the app answers .terminateLater and replies when every camera is closed.
+        func quit(warm: Bool) -> NSApplication.TerminateReply {
+            sessions.shutdownAll(warm: warm) { NSApp.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        }
+        return MainActor.assumeIsolated {
             let cooled = sessions.tabs.filter { $0.connected && $0.cooling?.on == true }
             guard !cooled.isEmpty, ProcessInfo.processInfo.environment["ASTRO_SNAPSHOT"] == nil else {
-                sessions.shutdownAll(warm: false)
-                return .terminateNow
+                return quit(warm: false)
             }
             let alert = NSAlert()
             alert.messageText = cooled.count == 1 ? "The cooler is on." : "\(cooled.count) coolers are on."
@@ -27,8 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Quit, Leave Cooler On")
             alert.addButton(withTitle: "Cancel")
             switch alert.runModal() {
-            case .alertFirstButtonReturn: sessions.shutdownAll(warm: true); return .terminateNow
-            case .alertSecondButtonReturn: sessions.shutdownAll(warm: false); return .terminateNow
+            case .alertFirstButtonReturn: return quit(warm: true)
+            case .alertSecondButtonReturn: return quit(warm: false)
             default: return .terminateCancel
             }
         }
@@ -61,8 +65,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             after(1.0) { m.exposure = Double(ProcessInfo.processInfo.environment["ASTRO_TEST_EXP"] ?? "") ?? 0.1; m.expose(loop: true) }
             after(3.0) {
-                let t0 = Date(); self.sessions.shutdownAll(warm: false); report(t0, "quit during loop")
-                print("open simulated cameras after quit: \(SimulatedCamera.openCount)"); fflush(stdout); exit(0)
+                let t0 = Date()
+                self.sessions.shutdownAll(warm: false) {
+                    print(String(format: "all cameras and libraries closed after %.3f s (off the main thread)", Date().timeIntervalSince(t0)))
+                    print("open simulated cameras after quit: \(SimulatedCamera.openCount)"); fflush(stdout); exit(0)
+                }
+                report(t0, "quit during loop")
             }
         }
     }

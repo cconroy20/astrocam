@@ -255,16 +255,22 @@ final class Sessions: ObservableObject {
 
     /// Closes every camera, then the libraries, for quitting. Every camera is told to cancel first, then each queue
     /// is waited on for at most 5 s in all, so quitting never hangs on a camera that does not answer. The
-    /// libraries are shut down only when every camera closed and no scan runs.
-    func shutdownAll(warm: Bool) {
+    /// libraries are shut down only when every camera closed and no scan runs. The waits and the library
+    /// shutdown (Atik's alone takes 0.8 s) run off the main thread; `done` runs on main when all of it ends.
+    func shutdownAll(warm: Bool, done: @escaping @MainActor () -> Void) {
         shuttingDown = true
         timer?.invalidate()
         var groups = closing
         for m in tabs { groups.append(m.shutdown(warm: warm && m.cooling?.on == true)) }
-        let deadline = DispatchTime.now() + 5
-        var clean = true
-        for g in groups + [scanGroup] where g.wait(timeout: deadline) != .success { clean = false }
-        if clean { Devices.shutdown() }
+        groups.append(scanGroup)
+        let all = groups
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = DispatchTime.now() + 5
+            var clean = true
+            for g in all where g.wait(timeout: deadline) != .success { clean = false }
+            if clean { Devices.shutdown() }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done() } }
+        }
     }
 }
 
