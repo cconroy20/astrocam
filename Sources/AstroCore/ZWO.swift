@@ -790,17 +790,22 @@ public final class ZWOCamera: CameraBackend {
         return liveExposure
     }
 
+    /// The longest single ASIGetVideoData wait, in ms: the bound on how long cancel() can go unheard.
+    private static let liveSliceMs = 50.0
+
     public func nextFrame(timeout: Double) throws -> Frame? {
         guard live else { throw CameraError("the live stream is not running") }
         if isCanceled { Thread.sleep(forTimeInterval: 0.02); return nil }
         let count = liveROI.w * liveROI.h, size = count * (bits == 8 ? 1 : 2)
-        // The wait is cut into slices so that cancel() is heard within a quarter second. One allocation receives the
-        // frame; the SDK writes straight into it.
+        // The wait is cut into slices so that cancel() is heard within one slice (50 ms), and Stop, which queues
+        // behind this read on the camera queue, waits at most that plus the frame's conversion. A slice that times out
+        // costs nothing: the SDK keeps a frame that arrives between calls, and a short exposure returns as soon as the
+        // frame is there. One allocation receives the frame; the SDK writes straight into it.
         var code = Int32(ASI_ERROR_TIMEOUT.rawValue)
         let deadline = Date().addingTimeInterval(max(timeout, 0.001))
         func read(_ raw: UnsafeMutablePointer<UInt8>) {
             while true {
-                let ms = Int32(max(1, min(250, deadline.timeIntervalSinceNow * 1000)))
+                let ms = Int32(max(1, min(Self.liveSliceMs, deadline.timeIntervalSinceNow * 1000)))
                 code = ASIGetVideoData(id, raw, size, ms)
                 if code != Int32(ASI_ERROR_TIMEOUT.rawValue) || isCanceled || Date() >= deadline { break }
             }

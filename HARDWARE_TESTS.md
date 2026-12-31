@@ -28,7 +28,8 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 ## ZWO
 
 - A loop at 1 s, then 10 ms, then 1 s labels each frame with the exposure it was taken at. The frames just after a change are held back, and none is stale.
-- A loop at an exposure of several seconds returns each frame. Live reads now wait in 250 ms pieces. This is the riskiest of the changes.
+- A loop at an exposure of several seconds returns each frame. Live reads now wait in 50 ms pieces. This is the riskiest of the changes.
+- Stop in a loop at 5 s and at 30 s exposures. The tab goes idle at once, and the camera is ready again within about 0.1 s (timestamps in the log). Then a loop at 1 ms and at 10 ms, with the frame rate and the dropped count compared with the 250 ms version: they should match, and the CPU load should not rise.
 - A scan during a loop shows no stall and no second tab for the same camera.
 - Unplug during a loop. The tab reports the loss within a few seconds without using the CPU.
 - Warm Up raises the target 5 °C per minute and ends with the cooler off. Quit and tab close with the cooler on switch it off at once.
@@ -39,6 +40,8 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 - A frame of a real scene, with the lens capped and then lit, has sensible counts.
 - After a replug the tab connects to the same serial. With two Atik cameras, each tab keeps its own camera.
 - Binning at 2×, 3× and 4×, full frame and with a subframe. Each frame is 1/k of the size in each axis, has the expected origin and keeps the unbinned mean. Note the maximum that ArtemisGetMaxBin reports for the Apx26. When the SDK refuses a binning, the app averages the frame itself.
+
+- Stop during the download of a full frame (an Apx26 takes a second or two). The tab goes idle at once and the stopped frame never appears. Expose again at once: the next frame arrives after the old download ends (at most about 2 s) and shows the new exposure's data, not the stopped one. If the camera reports an old frame as ready, `ArtemisStartExposure` does not clear `ArtemisImageReady`, and `begin()` needs to wait for it. Try `ArtemisStopExposure` in place of `ArtemisAbortExposure` and note whether either shortens the download. Close the tab and quit during a download: the camera closes within about 2 s, and a replug finds it healthy.
 
 ## Settings and status (2026-12-30 changes)
 
