@@ -121,8 +121,8 @@ final class CameraModel: ObservableObject {
     @Published private(set) var cham = CameraSettings()
     @Published private(set) var deviceTemp: Double?
     /// Frames per second over the last second or two of a stream, as measured here.
-    @Published private(set) var fps: Double?
-    @Published private(set) var dropped = 0               // frames the camera lost in this stream
+    private(set) var fps: Double? { get { rateState.fps } set { rateState.fps = newValue } }
+    private(set) var dropped: Int { get { rateState.dropped } set { rateState.dropped = newValue } }               // frames the camera lost in this stream
     /// Binning for cameras that bin in hardware (the Chameleon); the Atik cameras bin only in software.
     @Published var bin = 1 { didSet { defaults.set(bin, forKey: "bin") } }
 
@@ -163,11 +163,13 @@ final class CameraModel: ObservableObject {
     @Published var interval = 0.0
     @Published private(set) var running = false
     @Published private(set) var looping = false
-    @Published private(set) var progress = ExposureProgress()
+    // Per-frame values live in small observable objects (LiveState.swift); the model forwards to them unpublished.
+    let progressState = ProgressState(), rateState = RateState(), statsState = StatsState()
+    private(set) var progress: ExposureProgress { get { progressState.progress } set { progressState.progress = newValue } }
     @Published private(set) var frameNumber = 0           // frames taken this session
     @Published private(set) var sequenceDone = 0
     @Published private(set) var sequenceTotal = 0
-    @Published private(set) var exposureStarted: Date?
+    private(set) var exposureStarted: Date? { get { progressState.exposureStarted } set { progressState.exposureStarted = newValue } }
 
     // Display
     /// The frame shown and measured: the camera's frame with the background removed when that is on.
@@ -184,7 +186,7 @@ final class CameraModel: ObservableObject {
     @Published private(set) var bgSummary: BackgroundEstimate?
     private let bgTracker = BackgroundTracker()
     @Published private(set) var display: DisplayImage?
-    @Published private(set) var stats: Stats?
+    private(set) var stats: Stats? { get { statsState.stats } set { statsState.stats = newValue } }
     @Published var autoLevels: AutoLevels = .zscale {
         didSet {
             if autoLevels == .manual { holdLevels = true } else { lastAuto = autoLevels }
@@ -222,7 +224,7 @@ final class CameraModel: ObservableObject {
     @Published var black = 0.0
     @Published var white = 65535.0
     @Published var box: PixelRect? { didSet { updateBoxStats() } }
-    @Published private(set) var boxStats: Stats?
+    private(set) var boxStats: Stats? { get { statsState.boxStats } set { statsState.boxStats = newValue } }
     @Published private(set) var starTarget: CGPoint?
     @Published private(set) var star: StarMeasurement?
     @Published private(set) var starHistory: [StarSample] = []
@@ -1304,7 +1306,7 @@ final class CameraModel: ObservableObject {
     /// The range the histogram plots. It stays put while the levels sit comfortably inside it, so the plot
     /// does not rescale with every frame of a run; it is refit when a level leaves it or the levels shrink to
     /// a small part of it.
-    @Published private(set) var histAxis: (lo: Double, hi: Double)?
+    private(set) var histAxis: (lo: Double, hi: Double)? { get { statsState.histAxis } set { statsState.histAxis = newValue } }
 
     func updateHistAxis(_ s: Stats? = nil, reset: Bool = false) {
         guard let s = s ?? stats else { histAxis = nil; return }

@@ -140,11 +140,13 @@ struct CameraPanel: View {
 /// The Chameleon's temperature and the frame rate, in the place the Atik's cooling takes.
 struct TemperaturePanel: View {
     @ObservedObject var model: CameraModel
+    @ObservedObject private var rate: RateState
+    init(model: CameraModel) { self.model = model; rate = model.rateState }
     var body: some View {
         Panel("Temperature") {
             Readout("Camera", model.deviceTemp.map { String(format: "%.1f °C", $0) } ?? "–")
                 .help("The camera body's own sensor (DeviceTemperature). It has no cooler.")
-            Readout("Frame rate", model.fps.map { String(format: "%.1f /s", $0) } ?? "–")
+            Readout("Frame rate", rate.fps.map { String(format: "%.1f /s", $0) } ?? "–")
                 .help("Frames per second received while Loop runs")
         }
     }
@@ -291,6 +293,9 @@ struct ExposurePanel: View {
 
 struct ExposureProgressView: View {
     @ObservedObject var model: CameraModel
+    @ObservedObject private var progressState: ProgressState
+    @ObservedObject private var rate: RateState
+    init(model: CameraModel) { self.model = model; progressState = model.progressState; rate = model.rateState }
 
     var body: some View {
         if model.liveActive {
@@ -314,7 +319,7 @@ struct ExposureProgressView: View {
                     .font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } else {
-            let p = model.progress
+            let p = progressState.progress
             let total = model.effectiveExposure
             let fraction: Double = switch p.phase {
             case .exposing: 1 - min(1, p.remaining / total)
@@ -337,9 +342,9 @@ struct ExposureProgressView: View {
     /// "Looping · 2.0 frames/s · frame 37 · dropped 2"
     private var liveText: String {
         var parts = ["Looping"]
-        if let f = model.fps { parts.append(String(format: "%.1f frames/s", f)) }
+        if let f = rate.fps { parts.append(String(format: "%.1f frames/s", f)) }
         parts.append(model.sequenceDone > 0 ? "frame \(model.sequenceDone)" : "waiting for the first frame")
-        if model.dropped > 0 { parts.append("dropped \(model.dropped)") }
+        if rate.dropped > 0 { parts.append("dropped \(rate.dropped)") }
         return parts.joined(separator: " · ")
     }
 
@@ -348,7 +353,7 @@ struct ExposureProgressView: View {
         case .exposing: return p.remaining > 0.05 ? String(format: "Exposing, %.1f s left", p.remaining) : "Exposing"
         case .reading: return "Reading out, \(p.download)%"
         case .downloading: return "Downloading, \(p.download)%"
-        case .waiting: return model.exposureStarted == nil ? "Waiting for the next frame" : "Starting"
+        case .waiting: return progressState.exposureStarted == nil ? "Waiting for the next frame" : "Starting"
         case .flushing: return "Flushing"
         case .idle: return "Starting"
         case .error: return "Camera error"

@@ -66,6 +66,8 @@ struct BackgroundPanel: View {
 
 struct DisplayPanel: View {
     @ObservedObject var model: CameraModel
+    @ObservedObject private var live: StatsState
+    init(model: CameraModel) { self.model = model; live = model.statsState }
 
     private var levelsNote: String {
         switch model.autoLevels {
@@ -78,7 +80,7 @@ struct DisplayPanel: View {
 
     var body: some View {
         Panel("Display levels") {
-            if let s = model.stats {
+            if let s = live.stats {
                 Histogram(model: model, stats: s).frame(height: 110)
                     .help(levelsNote + " Drag an orange line to move the black or white level.")
             }
@@ -90,7 +92,9 @@ struct DisplayPanel: View {
 /// lines; dragging a line moves that level. The axis holds still during a drag, so the line follows the pointer.
 struct Histogram: View {
     @ObservedObject var model: CameraModel
+    @ObservedObject private var live: StatsState
     let stats: Stats
+    init(model: CameraModel, stats: Stats) { self.model = model; self.stats = stats; live = model.statsState }
     @State private var frozenAxis: (lo: Double, hi: Double)?
     @State private var grabbed: Int?          // 0 black, 1 white, -1 a drag that started away from both lines
     private let grabDistance: CGFloat = 8
@@ -99,7 +103,7 @@ struct Histogram: View {
     /// that has been dragged past either end at that end.
     private var axis: (lo: Double, hi: Double) {
         if let f = frozenAxis { return (min(f.lo, model.black), max(f.hi, model.white)) }
-        if let a = model.histAxis { return (min(a.lo, model.black), max(a.hi, model.white)) }
+        if let a = live.histAxis { return (min(a.lo, model.black), max(a.hi, model.white)) }
         let span = max(model.white - model.black, 8)
         let lo = max(Double(stats.min), model.black - 0.4 * span)
         let hi = min(Double(stats.max), model.white + 0.4 * span)
@@ -178,6 +182,8 @@ struct Histogram: View {
 
 struct FramePanel: View {
     @ObservedObject var model: CameraModel
+    @ObservedObject private var live: StatsState
+    init(model: CameraModel) { self.model = model; live = model.statsState }
 
     /// A share of the frame as a percentage, with two significant figures below 1%.
     /// The saturated count, with the fraction of the frame in parentheses once it reaches 1%.
@@ -188,7 +194,7 @@ struct FramePanel: View {
 
     var body: some View {
         Panel("Frame stats") {
-            if let f = model.frame, let s = model.stats {
+            if let f = model.frame, let s = live.stats {
                 Text(model.sourceName.isEmpty
                      ? (f.runIndex > 0 ? "Frame \(f.runIndex) · " : "") + "\(f.kind.label) · \(CameraModel.timeLabel(f.exposure))" : model.sourceName)
                     .font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
@@ -209,9 +215,11 @@ struct FramePanel: View {
 
 struct BoxPanel: View {
     @ObservedObject var model: CameraModel
+    @ObservedObject private var live: StatsState
+    init(model: CameraModel) { self.model = model; live = model.statsState }
     var body: some View {
         Panel("Box") {
-            if let b = model.box, let s = model.boxStats {
+            if let b = model.box, let s = live.boxStats {
                 if model.units == .px || model.unitPerPixel == nil {
                     Readout("Box", "\(b.width) × \(b.height) at \(b.x), \(b.y)")
                 } else {
