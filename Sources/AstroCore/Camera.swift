@@ -817,6 +817,11 @@ public final class AtikSDKCamera: CameraBackend {
     public func abort() {
         guard let h = handle else { return }
         _ = ArtemisAbortExposure(h)
+        // The SDK cannot interrupt a download. Wait for the camera to go idle (at most 5 s, so closing stays bounded),
+        // so that nothing touches it mid-transfer and the next exposure starts from a clean state. The caller's
+        // frame is already discarded; Stop does not wait for this, it runs on the camera queue.
+        var waited = 0
+        while ArtemisCameraState(h) != 0 && waited < 250 { Thread.sleep(forTimeInterval: 0.02); waited += 1 }
         armed = false
         if sdkTriggerOn { _ = ArtemisTriggeredExposure(h, false); sdkTriggerOn = false }
     }

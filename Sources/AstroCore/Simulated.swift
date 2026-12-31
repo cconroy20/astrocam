@@ -243,7 +243,17 @@ public final class SimulatedCamera: CameraBackend {
         return ExposureProgress(ready: true, phase: .idle)
     }
 
-    public func abort() { aborted = true; started = nil; armedAt = nil }
+    /// ASTRO_SIM_ABORT=1 mimics an SDK whose abort cannot interrupt a download (the Atik one): abort() returns only
+    /// when the download in progress has ended, and cancel() does not shorten that.
+    private let abortWaitsForDownload = ProcessInfo.processInfo.environment["ASTRO_SIM_ABORT"] != nil
+
+    public func abort() {
+        if abortWaitsForDownload, let s = started, !aborted {
+            let left = length + readout - Date().timeIntervalSince(s)
+            if left > 0, Date().timeIntervalSince(s) >= length { Thread.sleep(forTimeInterval: left) }
+        }
+        aborted = true; started = nil; armedAt = nil
+    }
 
     // MARK: - Drawing, in electrons on the full-resolution readout region
 

@@ -62,6 +62,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let t0 = Date(); self.sessions.close(m); report(t0, "close during exposure")
                 after(1.0) { print("open simulated cameras after 1 s: \(SimulatedCamera.openCount)"); fflush(stdout); exit(0) }
             }
+        case "stopdownload":
+            // ASTRO_SIM_ABORT=1 makes the simulated abort wait out the download, as the Atik SDK does. Stops once the
+            // download starts, then exposes again at once: prints how long Stop held main, whether the tab was idle
+            // then, how long until the next frame, and how many frames arrived (the stopped one must not).
+            // The simulator's saved trigger setting may be external; it is put back at the end.
+            let savedTrigger = m.trigger
+            after(1.0) { m.trigger = TriggerSetup(); m.exposure = 0.1; m.expose() }
+            var stopped = false
+            var t0 = Date(), n0 = 0, t1: Date?
+            Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    if !stopped, m.running, m.progress.phase == .downloading {
+                        stopped = true
+                        t0 = Date(); n0 = m.frameNumber
+                        m.stop(); report(t0, "stop during download")
+                        print("running after stop: \(m.running)"); fflush(stdout)
+                        m.expose()
+                    } else if stopped, t1 == nil, m.frameNumber > n0 { t1 = Date() }
+                }
+            }
+            after(12.0) {
+                m.trigger = savedTrigger
+                print(String(format: "stopped: %@; next frame after %.2f s; frames since stop: %d", stopped ? "yes" : "no", t1?.timeIntervalSince(t0) ?? -1, m.frameNumber - n0)); fflush(stdout); exit(0)
+            }
         default:
             after(1.0) { m.exposure = Double(ProcessInfo.processInfo.environment["ASTRO_TEST_EXP"] ?? "") ?? 0.1; m.expose(loop: true) }
             after(3.0) {
