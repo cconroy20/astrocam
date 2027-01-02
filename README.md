@@ -14,7 +14,7 @@ Astrocam is a Mac app for running astronomical and machine-vision cameras. Each 
 
 ## Installation
 
-Open `Astrocam.dmg` and drag Astrocam to Applications. The app needs an Apple Silicon Mac with macOS 14 or later (macOS 15 for ZWO cameras). No other software is required.
+Download [Astrocam.dmg](https://github.com/cconroy20/astrocam/releases/latest/download/Astrocam.dmg), open the disk image and drag Astrocam to Applications. The app needs an Apple Silicon Mac with macOS 14 or later (macOS 15 for ZWO cameras). No other software is required.
 
 The app is not signed with a developer certificate, so macOS blocks the first launch. Open System Settings > Privacy & Security and click Open Anyway beside the message that names Astrocam. The Terminal command `xattr -dr com.apple.quarantine /Applications/Astrocam.app` does the same.
 
