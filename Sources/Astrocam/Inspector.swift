@@ -258,7 +258,7 @@ struct StarPanel: View {
                         : model.length(ox + (m.x + 0.5) * bin, decimals: 2, suffix: false) + ", " + model.length(oy + (m.y + 0.5) * bin, decimals: 2))
                     .help(model.units == .px ? "Centroid in frame pixels" : "Centroid from the sensor's corner")
                 Readout("FWHM", model.length(m.fwhm * bin, decimals: 2)).help("Full width at half maximum, from the area above half the peak")
-                Readout("Peak", String(format: "%.0f above sky", m.peak), tint: m.saturated ? Theme.warn : nil)
+                Readout("Peak", String(format: "%.0f above sky", m.peak) + (m.saturated ? " (saturated)" : ""), tint: m.saturated ? Theme.warn : nil)
                     .help(m.saturated ? "Saturated: the FWHM and flux are underestimates." : "Brightest pixel above the sky")
                 Readout("Sky", String(format: "%.0f ± %.1f", m.sky, m.skyNoise))
                 Readout("Flux", String(format: "%.0f ADU", m.flux))
@@ -329,7 +329,7 @@ struct LogPanel: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(model.log) { l in
-                            Text("\(Self.time.string(from: l.time))  \(l.text)")
+                            Text("\(Self.time.string(from: l.time))  \(l.error ? "⚠ " : "")\(l.text)")
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(l.error ? Theme.warn : Theme.text.opacity(0.75))
                                 .textSelection(.enabled)

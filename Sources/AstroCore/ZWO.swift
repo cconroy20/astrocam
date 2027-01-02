@@ -199,7 +199,7 @@ public enum ZWOSDK {
         // The camera may have moved in the list since the scan: try its old slot first, then the others, and
         // keep the one whose serial number matches.
         if let k = cands.firstIndex(where: { $0.0 == d.index }) { cands.insert(cands.remove(at: k), at: 0) }
-        var busy = false
+        var busy = false, unread = false
         for (i, info) in cands {
             let id = Int(info.CameraID), nm = name(info)
             lock.lock()
@@ -212,7 +212,11 @@ public enum ZWOSDK {
             func release() { lock.lock(); claimed.remove(id); lock.unlock() }
             guard ASIOpenCamera(info.CameraID) == 0 else { busy = true; release(); continue }
             let sn = serial(ofOpen: id) ?? ""
-            if !d.serial.isEmpty, !sn.isEmpty, sn != d.serial { ASICloseCamera(info.CameraID); release(); continue }
+            // A serial number that cannot be read is accepted only when no other ZWO camera could be the one meant.
+            if !d.serial.isEmpty, sn != d.serial, !(sn.isEmpty && cands.count == 1) {
+                if sn.isEmpty { unread = true }
+                ASICloseCamera(info.CameraID); release(); continue
+            }
             guard ASIInitCamera(info.CameraID) == 0 else { ASICloseCamera(info.CameraID); release(); throw CameraError("could not initialize \(nm)") }
             lock.lock()
             opened[id] = (nm, sn)
@@ -223,6 +227,7 @@ public enum ZWOSDK {
             return (id, info, sn)
         }
         if skipped { return nil }
+        if unread { throw CameraError("could not read the serial number of a ZWO camera, so it is not certain which one is \(d.name). Unplug it and plug it in again") }
         throw CameraError(busy ? "could not open \(d.name): is another program using it?" : "\(d.name) is no longer connected")
     }
 

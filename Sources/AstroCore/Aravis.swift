@@ -129,7 +129,8 @@ public final class AravisCamera: CameraBackend {
     private var chunksUnreadable = false                 // a frame came in a chunk layout Aravis cannot take an image from
     private var lastGood = Date()                        // live: when a frame last matched the settings
     var dead = false                             // the camera stopped answering: skip register writes when closing
-    private var aliveAt = Date.distantPast, aliveValue = true
+    private var aliveAt = Date.distantPast, aliveFailures = 0
+    private var controlLoss: ControlLoss?                // set by Aravis when a GigE camera drops this program's control
     private var exposureIncrement = 0.0                  // the camera's exposure step (seconds)
     private var isGigE = false, network = false           // a GigE Vision camera; opened through the network scan's interface
     private var decimation = 1
@@ -157,6 +158,7 @@ public final class AravisCamera: CameraBackend {
         }
         guard let c = opened else { throw CameraError("could not open \(device.name)") }
         cam = c
+        if device.network { controlLoss = ControlLoss.watch(c) }
         do { try setup(device) } catch { close(); throw error }
     }
 
@@ -190,7 +192,7 @@ public final class AravisCamera: CameraBackend {
         defer { if network { Network.lock.unlock() } }
         teardown()
         if let p = parser { g_object_unref(UnsafeMutableRawPointer(p)); parser = nil }
-        if let c = cam { g_object_unref(UnsafeMutableRawPointer(c)); cam = nil }
+        if let c = cam { controlLoss?.stop(c); controlLoss = nil; g_object_unref(UnsafeMutableRawPointer(c)); cam = nil }
     }
 
     func c() throws -> UnsafeMutablePointer<ArvCamera> {
@@ -268,7 +270,7 @@ public final class AravisCamera: CameraBackend {
     private func setupGigE() {
         guard let c = cam else { return }
         if Network.packetSize > 0 {
-            _ = gtry { arv_camera_gv_set_packet_size(c, Int32(Network.packetSize), $0) }
+            _ = gtry { arv_camera_gv_set_packet_size(c, Int32(clamping: Network.packetSize), $0) }
         } else if gtry({ arv_camera_gv_auto_packet_size(c, $0) }) == nil {
             warnOnce("could not negotiate a packet size; the camera keeps its own")
         }
@@ -503,11 +505,14 @@ public final class AravisCamera: CameraBackend {
     /// Reads one register, at most once a second: the caller may ask on every poll or frame.
     public func isAlive() -> Bool {
         guard let c = cam, !dead else { return false }
-        if Date().timeIntervalSince(aliveAt) < 1 { return aliveValue }
-        aliveValue = gtry { arv_camera_get_exposure_time(c, $0) } != nil
+        // A GigE camera that timed out this program's control (a pulled cable, a power cycle) still answers reads.
+        if controlLoss?.isSet == true { dead = true; return false }
+        if Date().timeIntervalSince(aliveAt) < 1 { return true }
         aliveAt = Date()
-        if !aliveValue { dead = true }
-        return aliveValue
+        // One failed read can be a passing timeout. Two in a row mean the camera is gone.
+        aliveFailures = gtry { arv_camera_get_exposure_time(c, $0) } != nil ? 0 : aliveFailures + 1
+        dead = aliveFailures >= 2
+        return !dead
     }
 
     public func deviceTemperature() -> Double? {
@@ -897,7 +902,13 @@ public final class AravisCamera: CameraBackend {
                 if ProcessInfo.processInfo.environment["ASTRO_DEBUG"] != nil, !ok {
                     FileHandle.standardError.write("dropped frame: status \(arv_buffer_get_status(b).rawValue), \(chunkValues(b)), want \(readBack)\n".data(using: .utf8)!)
                 }
-                if !complete { droppedFrames += 1 }
+                if !complete {
+                    droppedFrames += 1
+                    // The software trigger is sent again below. An external signal is gone with its frame.
+                    if waitingForTrigger, trigger.source == .external {
+                        warnOnce("the frame of an external trigger arrived damaged and was dropped; the camera waits for the next signal")
+                    }
+                }
                 if ok {
                     pending = b; exposing = false
                     if waitingForTrigger {
@@ -1128,9 +1139,11 @@ extension AravisCamera {
         guard isGigE, let c = cam else { throw CameraError("not available on this camera") }
         switch setting {
         case .gigePacketSize(let size):
+            // An idle triggered acquisition is only kept for the next exposure.
+            if acquiring, triggered, !exposing, pending == nil, !waitingForTrigger { teardown() }
             if acquiring { throw CameraError("Stop the exposure to change the packet size.") }
             if size > 0 {
-                try gcall("packet size") { arv_camera_gv_set_packet_size(c, Int32(size), $0) }
+                try gcall("packet size") { arv_camera_gv_set_packet_size(c, Int32(clamping: size), $0) }
             } else {
                 _ = try gcall("packet size") { arv_camera_gv_auto_packet_size(c, $0) }
             }
@@ -1143,5 +1156,33 @@ extension AravisCamera {
         default:
             throw CameraError("not available on this camera")
         }
+    }
+}
+
+/// Notes that a GigE camera took away this program's control, from Aravis's "control-lost" signal. The signal comes on
+/// Aravis's heartbeat thread, so the note is behind a lock; the signal connection holds its own reference to it.
+final class ControlLoss: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lost = false
+    private var handler: gulong = 0
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return lost }
+    private func set() { lock.lock(); lost = true; lock.unlock() }
+
+    static func watch(_ cam: UnsafeMutablePointer<ArvCamera>) -> ControlLoss? {
+        guard let dev = arv_camera_get_device(cam) else { return nil }
+        let note = ControlLoss()
+        let call: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void = { _, data in
+            if let data { Unmanaged<ControlLoss>.fromOpaque(data).takeUnretainedValue().set() }
+        }
+        note.handler = g_signal_connect_data(UnsafeMutableRawPointer(dev), "control-lost", unsafeBitCast(call, to: GCallback.self),
+                                             Unmanaged.passRetained(note).toOpaque(), { data, _ in
+            if let data { Unmanaged<ControlLoss>.fromOpaque(data).release() }
+        }, GConnectFlags(rawValue: 0))
+        return note
+    }
+
+    func stop(_ cam: UnsafeMutablePointer<ArvCamera>) {
+        if handler != 0, let dev = arv_camera_get_device(cam) { g_signal_handler_disconnect(UnsafeMutableRawPointer(dev), handler) }
+        handler = 0
     }
 }

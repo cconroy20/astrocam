@@ -26,7 +26,7 @@ struct ProfileView: View {
         VStack(alignment: .leading, spacing: 10) {
             if let f = model.frame, let m = model.star {
                 let all = StarMeter.profile(f, m)
-                let points = all.filter { !logScale || $0.v > 0 }
+                let points = Self.thinned(all, core: 2 * m.fwhm).filter { !logScale || $0.v > 0 }
                 let auto = autoDomains(m, points)
                 let x = domain(auto.x, xLo, xHi), y = domain(auto.y, yLo, yHi)
                 header(m)
@@ -49,6 +49,18 @@ struct ProfileView: View {
         .background(Theme.panel)
         .font(.system(size: 13.5))
         .onChange(of: logScale) { _, _ in xLo = nil; xHi = nil; yLo = nil; yHi = nil }
+    }
+
+    /// At most a few thousand points to draw, since a wide annulus holds hundreds of thousands of pixels. Pixels within
+    /// `core` of the center are kept as far as possible and the sky is thinned. The mean profile uses them all.
+    static func thinned(_ pts: [(r: Double, v: Double)], core: Double, limit: Int = 3000) -> [(r: Double, v: Double)] {
+        guard pts.count > limit else { return pts }
+        let inner = pts.filter { $0.r <= core }, outer = pts.filter { $0.r > core }
+        func every(_ p: [(r: Double, v: Double)], _ n: Int) -> [(r: Double, v: Double)] {
+            let step = Swift.max(1, (p.count + n - 1) / Swift.max(n, 1))
+            return stride(from: 0, to: p.count, by: step).map { p[$0] }
+        }
+        return every(inner, limit / 2) + every(outer, limit / 2)
     }
 
     private var bin: Double { Double(model.frame?.binX ?? 1) }
@@ -114,7 +126,7 @@ struct ProfileView: View {
     private func header(_ m: StarMeasurement) -> some View {
         HStack(spacing: 20) {
             stat("FWHM", model.length(m.fwhm * bin, decimals: 2))
-            stat("Peak", String(format: "%.0f", m.peak), tint: m.saturated ? Theme.warn : nil)
+            stat("Peak", String(format: "%.0f", m.peak) + (m.saturated ? " (saturated)" : ""), tint: m.saturated ? Theme.warn : nil)
             stat("Sky", String(format: "%.0f ± %.1f", m.sky, m.skyNoise))
             stat("S/N", String(format: "%.0f", m.snr))
             Spacer()

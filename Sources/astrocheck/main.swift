@@ -15,6 +15,8 @@ import AstroCore
 //   astrocheck armed            the trigger caps, then a button trigger, an external trigger that never comes (canceled), and Software again
 //   astrocheck change           Aravis: changes gain and exposure during a live stream and while armed for a trigger, and
 //                               checks that the first frame after each change was taken with the new settings
+//   astrocheck packet           GigE: changes the packet size between triggered exposures and while one waits
+//   astrocheck alive [S]        asks for S seconds (default 20) whether the camera is still there; unplug or restart it meanwhile
 //   astrocheck cancel           start a long exposure and a live stream, cancel each, and time how fast it returns
 //   astrocheck sim [FILE]       run the simulated camera, check the FITS round trip and star measurement
 // Set ASTRO_CAMERA=N to choose camera N from the list for every command. Set ASTRO_NETWORK=1 to add GigE Vision
@@ -172,6 +174,33 @@ do {
         print((f != nil ? "PASS" : "FAIL") + "  the trigger gives a frame, gain \(f?.gainDB ?? -1) dB")
         try cam.setTrigger(TriggerSetup())
         for w in cam.takeWarnings() { print("warning: \(w)") }
+    case "packet":
+        // GigE: the packet size can change between triggered exposures, and not while one waits.
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        try cam.setTrigger(TriggerSetup(source: .manual))
+        func one() throws {
+            try cam.begin(exposure: 0.05, kind: .light, bin: 1, subframe: nil)
+            try cam.sendSoftTrigger()
+            let t0 = Date()
+            while !cam.poll().ready, Date().timeIntervalSince(t0) < 5 { Thread.sleep(forTimeInterval: 0.005) }
+            _ = try cam.finish()
+        }
+        try one()
+        do { try cam.set(.gigePacketSize(1400)); print("PASS  the packet size changes between triggered frames") } catch { print("FAIL  \(error.localizedDescription)") }
+        do { try one(); print("PASS  the next triggered frame arrives") } catch { print("FAIL  \(error.localizedDescription)") }
+        try cam.begin(exposure: 0.05, kind: .light, bin: 1, subframe: nil)
+        print(((try? cam.set(.gigePacketSize(1500))) == nil ? "PASS" : "FAIL") + "  a change is refused while a frame waits for its trigger")
+        cam.cancel(); cam.abort()
+        try cam.setTrigger(TriggerSetup())
+    case "alive":
+        // Asks once a second whether the camera is still there: pull the cable or restart the camera meanwhile.
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        let t0 = Date(), seconds = args.count > 1 ? Double(args[1]) ?? 20 : 20
+        print("connected"); fflush(stdout)
+        while cam.isAlive(), Date().timeIntervalSince(t0) < seconds { Thread.sleep(forTimeInterval: 0.25) }
+        print(String(format: cam.isAlive() ? "still there after %.1f s" : "lost after %.1f s", Date().timeIntervalSince(t0)))
     case "cancel":
         let (_, cam) = try pick()
         defer { cam.close(); Devices.shutdown() }

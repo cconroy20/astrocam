@@ -35,7 +35,8 @@ public struct FITSCard {
     }
 
     private func pad(_ s: String) -> String {
-        let ascii = String(s.unicodeScalars.map { $0.isASCII ? Character($0) : "?" })
+        // A card holds only the printable ASCII characters: a tab or other control character becomes a space.
+        let ascii = String(s.unicodeScalars.map { !$0.isASCII ? "?" : $0.value < 32 || $0.value == 127 ? " " : Character($0) })
         return String(ascii.prefix(80)).padding(toLength: 80, withPad: " ", startingAt: 0)
     }
 }
@@ -154,7 +155,10 @@ public enum FITS {
         }
         if let t = f.trigger {
             c.append(FITSCard("TRIGGER", .string(t), "exposure started by a trigger"))
-            if t.contains("level") { c.append(FITSCard("COMMENT", nil, "Level trigger: the signal sets the exposure; EXPTIME is the nominal value.")) }
+            if t.contains("level") { 
+                c.append(FITSCard("COMMENT", nil, "Level trigger: the signal sets the exposure length."))
+                c.append(FITSCard("COMMENT", nil, "EXPTIME is the nominal value."))
+            }
         }
         if let e = f.egain { c.append(FITSCard("EGAIN", .double(e, 4), "electrons per ADU at this gain, from the SDK")) }
         if let g = f.gainDB { c.append(FITSCard("GAIN", .double(g, 2), "dB")) }
@@ -262,6 +266,7 @@ public enum FITS {
         guard naxis >= 2, let w = int("NAXIS1"), let h = int("NAXIS2"), w > 0, h > 0 else {
             throw CameraError("the primary HDU holds no 2-D image")
         }
+        guard naxis <= 999 else { throw CameraError("NAXIS \(naxis) is not valid") }
         for k in stride(from: 3, through: naxis, by: 1) where (int("NAXIS\(k)") ?? 1) != 1 {
             throw CameraError("the image is a cube; only 2-D images can be opened")
         }

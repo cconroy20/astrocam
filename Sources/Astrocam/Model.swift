@@ -186,7 +186,7 @@ final class CameraModel: ObservableObject {
     @Published var bgShowModel = false { didSet { reprocess() } }
     /// The last estimate's numbers, without its pixel map.
     @Published private(set) var bgSummary: BackgroundEstimate?
-    private let bgTracker = BackgroundTracker()
+    let bgTracker = BackgroundTracker()
     @Published private(set) var display: DisplayImage?
     private(set) var stats: Stats? { get { statsState.stats } set { statsState.stats = newValue } }
     @Published var autoLevels: AutoLevels = .zscale {
@@ -564,6 +564,8 @@ final class CameraModel: ObservableObject {
                     want.reverseY = d.object(forKey: "ch.mirrorY") as? Bool ?? false
                     want.binSum = d.object(forKey: "ch.binSum") as? Bool ?? false
                     if let v = d.object(forKey: "ch.gamma") as? Double, k.hasGamma { want.gamma = v }
+                    if k.maxDecimation > 1, let v = d.object(forKey: "ch.decimation") as? Int { want.decimation = min(max(v, 1), k.maxDecimation) }
+                    if k.hasLUT, let v = d.object(forKey: "ch.lut") as? Bool { want.lutEnabled = v }
                     do { applied = try cam.apply(want) } catch {
                         applied = (try? cam.settings()) ?? nil
                         settingsError = error.localizedDescription
@@ -827,9 +829,10 @@ final class CameraModel: ObservableObject {
                 if c.on, c.setpoint == nil { c.setpoint = (cam as? ZWOCamera)?.appliedSetpoint }
                 return c
             } }) else { return }
-            let lost = cam.droppedFrames
+            let lost = cam.droppedFrames, warnings = cam.takeWarnings()
             Task { @MainActor in
                 if self.dropped != lost { self.dropped = lost }
+                for w in warnings { self.note("Camera: \(w)", error: true) }
                 switch result {
                 case .success(let c):
                     self.statusFailures = 0
@@ -911,6 +914,7 @@ final class CameraModel: ObservableObject {
         d.set(cham.gain, forKey: "ch.gain"); d.set(cham.pixelFormat, forKey: "ch.format"); d.set(cham.blackLevel, forKey: "ch.black")
         d.set(cham.frameRate, forKey: "ch.rate"); d.set(cham.reverseX, forKey: "ch.mirrorX"); d.set(cham.reverseY, forKey: "ch.mirrorY")
         d.set(cham.binSum, forKey: "ch.binSum"); d.set(cham.gamma, forKey: "ch.gamma")
+        d.set(cham.decimation, forKey: "ch.decimation"); d.set(cham.lutEnabled, forKey: "ch.lut")
         guard !chamApplyPending else { return }
         chamApplyPending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -1268,6 +1272,19 @@ final class CameraModel: ObservableObject {
                     self.finishSequence()
                 }
             }
+        }
+    }
+
+    enum SubframeEdge { case x, y, width, height }
+    /// Sets one of the subframe's numbers as typed, kept on the sensor. The number typed wins: the size shrinks to
+    /// make room for a position, and a size stops at the sensor's edge. The fields then show what will be used.
+    func setSubframe(_ edge: SubframeEdge, _ v: Int) {
+        let w = props?.width ?? 6248, h = props?.height ?? 4176
+        switch edge {
+        case .x: subframe.x = min(max(0, v), w - 16); subframe.width = min(subframe.width, w - subframe.x)
+        case .y: subframe.y = min(max(0, v), h - 16); subframe.height = min(subframe.height, h - subframe.y)
+        case .width: subframe.width = min(max(16, v), w - subframe.x)
+        case .height: subframe.height = min(max(16, v), h - subframe.y)
         }
     }
 
@@ -1822,8 +1839,8 @@ final class CameraModel: ObservableObject {
                 r.header[k].map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "' ")) }.flatMap { $0.isEmpty ? nil : $0 }
             }
             var f = Frame(pixels: r.pixels, width: r.width, height: r.height,
-                          x: max(0, int("XORGSUBF", 0)), y: max(0, int("YORGSUBF", 0)),
-                          binX: max(1, int("XBINNING", 1)), binY: max(1, int("YBINNING", 1)))
+                          x: min(max(0, int("XORGSUBF", 0)), 1_000_000), y: min(max(0, int("YORGSUBF", 0)), 1_000_000),
+                          binX: min(max(1, int("XBINNING", 1)), 64), binY: min(max(1, int("YBINNING", 1)), 64))
             f.exposure = num("EXPTIME") ?? num("EXPOSURE") ?? 0
             f.temperature = num("CCD-TEMP")
             f.setpoint = num("SET-TEMP")
@@ -1837,6 +1854,7 @@ final class CameraModel: ObservableObject {
             if let k = r.header["IMAGETYP"].flatMap(FrameKind.init(imageType:)) { f.kind = k }
             f.bitDepth = min(max(int("BITDEPTH", 16), 1), 16)
             f.pixelFormat = text("PIXFMT") ?? ""
+            bgTracker.reset()                              // a stored sky map belongs to the frames before this file
             show(f)
             sourceName = url.lastPathComponent
             openedID = UUID().uuidString

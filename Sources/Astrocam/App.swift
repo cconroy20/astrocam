@@ -101,7 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Debug hooks for checking the layout. ASTRO_SNAPSHOT=out.png draws the window into a PNG and quits.
     /// ASTRO_SIM=1 opens a simulator tab and takes one frame; ASTRO_SIM2=1 opens a second simulator tab with the
-    /// scene in ASTRO_SCENE2 and takes a frame there too; ASTRO_OPEN=file.fits opens a file;
+    /// scene in ASTRO_SCENE2 and takes a frame there too (of ASTRO_EXP2 seconds); ASTRO_WITH_CAMERAS=1 also scans for
+    /// cameras; ASTRO_EXPAND=1 draws all sections open and ASTRO_LOWER=1 leaves out the panels above the options; ASTRO_OPEN=file.fits opens a file;
     /// ASTRO_STAR=x,y measures a star; ASTRO_BOX=x,y,w,h draws a box; ASTRO_SUBFRAME=1 makes the box the readout
     /// region; ASTRO_LOOP=1 starts a loop in each tab that has a camera. The measurement hooks act on the tab
     /// in front. ASTRO_TAB=N brings tab N (from 0) to the front before the snapshot. ASTRO_ERROR=text shows a test error.
@@ -145,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else if let f = env["ASTRO_OPEN"] {
                 let m = sessions.openSimulator()
                 m.open(URL(fileURLWithPath: f))
-            } else {
+            } else if env["ASTRO_NO_SCAN"] == nil {         // ASTRO_NO_SCAN=1 shows the empty window and touches no camera
                 sessions.start()
                 if looping {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
@@ -282,9 +283,13 @@ struct EmptyTabs: View {
     @ObservedObject var sessions: Sessions
     var body: some View {
         VStack(spacing: 10) {
-            Text("No camera found").font(.system(size: 16.5, weight: .semibold)).foregroundStyle(Theme.text)
+            Text(sessions.available.isEmpty ? "No camera found" : "No camera open").font(.system(size: 16.5, weight: .semibold)).foregroundStyle(Theme.text)
             Text("Plug in an Atik, ZWO, Moravian or Chameleon camera and a tab opens. The simulator needs no camera.")
                 .font(.system(size: 13.5)).foregroundStyle(.secondary)
+            // A camera whose tab was closed is still plugged in.
+            ForEach(sessions.available) { d in
+                Button("Open \(d.name)  \(d.serial)") { sessions.activate(sessions.openTab(d)) }.buttonStyle(ChipStyle(active: true))
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text("If the camera does not appear:").foregroundStyle(Theme.text)
                 Text("· Quit SpinView, ASIStudio and other camera programs. Only one program can hold a camera.")
@@ -324,7 +329,7 @@ struct TabBar: View {
                 Image(systemName: "plus").font(.system(size: 12, weight: .semibold)).frame(width: 30, height: 28)
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("Open another camera, or the simulator")
+            .help("Open another camera, or the simulator").accessibilityLabel("Open another camera")
             Spacer(minLength: 0)
         }
         .frame(height: 30)
@@ -339,12 +344,19 @@ struct TabChip: View {
     var body: some View {
         let on = model.id == sessions.active?.id && !sessions.multiFront
         HStack(spacing: 7) {
-            StatusDot(status: model.status)
-            Text(model.title).font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
-                .foregroundStyle(on ? Theme.text : Color.secondary)
+            Button { sessions.activate(model) } label: {
+                HStack(spacing: 7) {
+                    StatusDot(status: model.status)
+                    Text(model.title).font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(on ? Theme.text : Color.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(BareStyle()).accessibilityAddTraits(on ? .isSelected : [])
             if let p = model.saveProblem { SaveWarning().help(p) }
             Button { sessions.close(model) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
                 .buttonStyle(.plain).foregroundStyle(.secondary).help("Close this tab and release its camera")
+                .accessibilityLabel("Close \(model.title)")
         }
         .padding(.horizontal, 12).frame(height: 30)
         .frame(maxWidth: 260)
@@ -366,7 +378,8 @@ struct SaveWarning: View {
     }
 }
 
-/// A tab's status: idle, exposing or streaming, error, or disconnected (hollow).
+/// A tab's status: a dot when idle, a play sign when exposing or streaming, an exclamation mark after an error, and a
+/// hollow dot when disconnected.
 struct StatusDot: View {
     let status: TabStatus
     private var helpText: String {
@@ -380,14 +393,16 @@ struct StatusDot: View {
     var body: some View {
         Group {
             switch status {
-            case .idle: Circle().fill(Theme.heading)
-            case .running: Circle().fill(Theme.accent)
-            case .error: Circle().fill(Theme.warn)
-            case .disconnected: Circle().stroke(Theme.heading, lineWidth: 1.2)
+            // Each state has its own shape as well as its color.
+            case .idle: Circle().fill(Theme.heading).frame(width: 8, height: 8)
+            case .running: Image(systemName: "play.fill").resizable().foregroundStyle(Theme.accent).frame(width: 9, height: 10)
+            case .error: Image(systemName: "exclamationmark.circle.fill").resizable().foregroundStyle(Theme.warn)
+            case .disconnected: Circle().stroke(Theme.heading, lineWidth: 1.2).frame(width: 8, height: 8)
             }
         }
-        .frame(width: 8, height: 8)
+        .frame(width: 11, height: 11)
         .help(helpText)
+        .accessibilityElement(children: .ignore).accessibilityLabel(helpText)
     }
 }
 
@@ -459,7 +474,7 @@ struct ImageToolbar: View {
                 Segmented(selection: $model.holdLevels, options: [(false, "Adapt"), (true, "Fixed")])
                     .disabled(model.autoLevels == .manual)
                     .padding(.leading, 8)
-                    .help("Adapt: each new frame sets its own black and white levels with the chosen range. Fixed: new frames keep the current levels, so frames can be compared as exposures change.")
+                    .help(model.autoLevels == .manual ? "Manual levels stay as set. Choose another range to let new frames set their own." : "Adapt: each new frame sets its own black and white levels with the chosen range. Fixed: new frames keep the current levels, so frames can be compared as exposures change.")
                 Spacer(minLength: 0)
             }
             ScaleBar(model: model)
@@ -647,7 +662,7 @@ struct StatusBar: View {
             Spacer(minLength: 0)
             if let m = model.star {
                 // The number to watch while focusing.
-                Text("FWHM \(model.length(m.fwhm * Double(model.frame?.binX ?? 1), decimals: 2))")
+                Text("FWHM \(model.length(m.fwhm * Double(model.frame?.binX ?? 1), decimals: 2))\(m.saturated ? " (saturated)" : "")")
                     .monospacedDigit().foregroundStyle(m.saturated ? Theme.warn : Theme.text)
                     .help(m.saturated ? "FWHM of the source, which is saturated: an underestimate" : "FWHM of the source being followed")
             }

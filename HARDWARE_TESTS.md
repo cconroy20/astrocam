@@ -23,6 +23,13 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 - Loop on the ZWO at full frame with Mesh background: the picture keeps updating.
 - Save a frame to an external exFAT drive.
 - Connect one camera while another of the same make loops, and while another is unplugged: the loop does not pause.
+- mvBlueCOUGAR-X: pull the network cable for 10 s during a pause between exposures. The tab shows a lost camera and reconnects.
+- mvBlueCOUGAR-X: change the packet size after a Button-triggered frame. The change is accepted.
+- mvBlueCOUGAR-X and Chameleon: set decimation and the look-up table, then reconnect. Both settings come back.
+- Atik: restart the app with the cooler on and take a frame. The header has the setpoint (SET-TEMP).
+- Two ZWO cameras: each tab opens the camera with the matching serial number.
+- Moravian: a saved read mode and gain are in effect after a reconnect. The log has no warning.
+- Close the tab of a connected camera and choose Scan Again. The tab comes back.
 
 ## Two cameras of the same make
 

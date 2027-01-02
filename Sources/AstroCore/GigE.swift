@@ -128,11 +128,14 @@ public enum Network {
         lock.lock(); defer { lock.unlock() }
         let iface = arv_gv_interface_get_instance()
         do {
-            guard let dev = try gcall("open \(address)", { arv_interface_open_device(iface, address, $0) }),
-                  let cam = try gcall("open \(address)", { arv_camera_new_with_device(dev, $0) }) else {
+            guard let dev = try gcall("open \(address)", { arv_interface_open_device(iface, address, $0) }) else {
                 throw CameraError("could not open the camera at \(address)")
             }
-            g_object_unref(UnsafeMutableRawPointer(dev))     // the camera holds its own reference
+            // The camera holds its own reference. Without one, this lets go of the device, and with it control.
+            defer { g_object_unref(UnsafeMutableRawPointer(dev)) }
+            guard let cam = try gcall("open \(address)", { arv_camera_new_with_device(dev, $0) }) else {
+                throw CameraError("could not open the camera at \(address)")
+            }
             return cam
         } catch let e as CameraError {
             throw CameraError(e.message + ". Check that the camera is powered and on the same subnet, that the macOS firewall allows Astrocam "

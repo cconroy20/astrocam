@@ -54,12 +54,19 @@ final class Sessions: ObservableObject {
         scan()
         scanNetwork()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.scan(); self?.scanNetwork() }
+            Task { @MainActor in self?.scan(); self?.scanNetwork(); self?.retryAddresses() }
         }
         if let t = timer { RunLoop.main.add(t, forMode: .common) }
     }
 
-    func rescanNow() { scan(force: true); scanNetwork(force: true) }
+    /// Looks again now. Asking for a scan also brings back cameras whose tab was closed.
+    func rescanNow() { closedByUser.removeAll(); scan(force: true); scanNetwork(force: true) }
+
+    /// With discovery off no scan finds a camera that was opened by its address, so a lost one is tried directly.
+    private func retryAddresses() {
+        guard !networkEnabled, !shuttingDown else { return }
+        for m in tabs where m.device?.network == true && m.wantsReattach { m.connect() }
+    }
 
     // MARK: - Network cameras
 

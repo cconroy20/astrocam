@@ -242,15 +242,15 @@ struct ExposurePanel: View {
             }
             .disabled(model.frameType == .bias)
             Toggle("Subframe", isOn: $model.useSubframe).font(.system(size: 13.5))
-                .help("Read out only part of the sensor. x, y, width and height are in sensor pixels. Drag the dashed outline on the image to move it, or its edges to resize it.")
+                .help("Read out only part of the sensor. x, y, width and height are in sensor pixels. Drag the dashed outline on the image to move it, or its edges to resize it. Press Return to set a number: it is kept on the sensor, and the size shrinks to make room for a position. A camera can round the region; Frame stats shows the one read out.")
             if model.useSubframe {
                 HStack(spacing: 4) {
-                    Text("x").foregroundStyle(.secondary); IntField(title: "x", value: $model.subframe.x, width: 52)
-                    Text("y").foregroundStyle(.secondary); IntField(title: "y", value: $model.subframe.y, width: 52)
+                    Text("x").foregroundStyle(.secondary); IntField(title: "x", value: Binding(get: { model.subframe.x }, set: { model.setSubframe(.x, $0) }), width: 52, live: false)
+                    Text("y").foregroundStyle(.secondary); IntField(title: "y", value: Binding(get: { model.subframe.y }, set: { model.setSubframe(.y, $0) }), width: 52, live: false)
                 }.font(.system(size: 13.5))
                 HStack(spacing: 4) {
-                    Text("w").foregroundStyle(.secondary); IntField(title: "w", value: $model.subframe.width, width: 52)
-                    Text("h").foregroundStyle(.secondary); IntField(title: "h", value: $model.subframe.height, width: 52)
+                    Text("w").foregroundStyle(.secondary); IntField(title: "w", value: Binding(get: { model.subframe.width }, set: { model.setSubframe(.width, $0) }), width: 52, live: false)
+                    Text("h").foregroundStyle(.secondary); IntField(title: "h", value: Binding(get: { model.subframe.height }, set: { model.setSubframe(.height, $0) }), width: 52, live: false)
                 }.font(.system(size: 13.5))
                 Button("Center") {
                     if let p = model.props {
@@ -490,11 +490,11 @@ struct OptionsPanel: View {
     @ViewBuilder private var content: some View {
         if let caps = model.caps {
             let has = caps.cameraList.filter(\.1).map(\.0)
-            Readout("Hardware", has.isEmpty ? "none" : "\(has.count) flags")
-                .help(has.isEmpty ? "The camera reports no optional hardware: no shutter, preview mode, window heater or 8-bit download." :
-                        "The camera reports: " + has.joined(separator: ", "))
-            Readout("Cooler", String(format: "flags 0x%x", caps.coolingFlags))
-                .help("Cooler: " + caps.coolingList.filter(\.1).map(\.0).joined(separator: ", "))
+            let cool = caps.coolingList.dropFirst().filter(\.1).map(\.0)
+            NamesRow(label: "Hardware", names: has.isEmpty ? "none reported" : has.joined(separator: ", "))
+                .help("The optional hardware the camera reports")
+            NamesRow(label: "Cooler", names: caps.coolingFlags & 1 == 0 ? "none" : cool.isEmpty ? "yes" : cool.joined(separator: ", "))
+                .help("How the camera's cooler can be controlled")
             Readout("Sensor", caps.color ? "color" : "mono")
                 .help(caps.fastMode ? "The SDK offers a fast mode for this camera; the app does not use it." : "")
         }
@@ -676,7 +676,7 @@ struct ChameleonOptionsPanel: View {
                     ForEach(1...caps.maxDecimation, id: \.self) { Text($0 == 1 ? "None" : "Every \($0) pixels").tag($0) }
                 }
                 .font(.system(size: 13.5)).disabled(model.running)
-                .help("Keep every n-th pixel in x and y. The frame header counts it with the binning.")
+                .help(model.help("Keep every n-th pixel in x and y. The frame header counts it with the binning.", changing: "the decimation"))
             }
             FeatureRows(model: model, group: "Sensor")
 
@@ -838,6 +838,17 @@ struct TriggerRows: View {
     }
 }
 
+/// A label over a list of names that can run to several lines.
+struct NamesRow: View {
+    let label: String, names: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.system(size: 13.5)).foregroundStyle(.secondary)
+            Text(names).font(.system(size: 12.5)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// 8-bit or 16-bit frames, for cameras that offer both.
 struct BitDepthRow: View {
     @ObservedObject var model: CameraModel
@@ -867,9 +878,11 @@ struct GpioRows: View {
                     Text("Line \(n)").font(.system(size: 13.5)).frame(width: 46, alignment: .leading)
                     Segmented(selection: Binding(get: { out }, set: { model.setGpio(direction: $0 ? g.direction | (1 << n) : g.direction & ~(1 << n)) }),
                               options: [(false, "In"), (true, "Out")]).disabled(model.running)
+                        .help(model.help("Whether the camera reads this line or drives it", changing: "the line"))
                     if out {
                         Toggle("High", isOn: Binding(get: { high }, set: { model.setGpio(values: $0 ? g.values | (1 << n) : g.values & ~(1 << n)) }))
                             .font(.system(size: 13.5)).disabled(model.running)
+                            .help(model.help("Drive the line high", changing: "the line"))
                     } else {
                         Text(high ? "reads high" : "reads low").font(.system(size: 13)).foregroundStyle(.secondary)
                     }
@@ -978,7 +991,7 @@ struct FeatureRows: View {
             switch f.kind {
             case .toggle:
                 Toggle(f.label, isOn: Binding(get: { f.value == .flag(true) }, set: { model.setFeature(f, .flag($0)) }))
-                    .font(.system(size: 13.5)).disabled(model.running).help(f.help)
+                    .font(.system(size: 13.5)).disabled(model.running).help(model.help(f.help, changing: "this setting"))
             case .integer(let lo, let hi), .real(let lo, let hi):
                 HStack(spacing: 6) {
                     Text(f.label).foregroundStyle(.secondary)
@@ -987,12 +1000,12 @@ struct FeatureRows: View {
                                 width: 60, format: .number.precision(.fractionLength(0...(f.scale > 1 ? 1 : 3))).grouping(.never), live: false)
                     Text(f.unit.isEmpty ? String(format: "%g–%g", lo / f.scale, hi / f.scale) : String(format: "%@  (%g–%g)", f.unit, lo / f.scale, hi / f.scale)).foregroundStyle(.tertiary)
                 }
-                .font(.system(size: 13.5)).disabled(model.running).help(f.help + " Press Return to set it.")
+                .font(.system(size: 13.5)).disabled(model.running).help(model.help(f.help + " Press Return to set it.", changing: "this setting"))
             case .choice(let entries):
                 Picker(f.label, selection: Binding(get: { if case .text(let t) = f.value { t } else { "" } }, set: { model.setFeature(f, .text($0)) })) {
                     ForEach(entries, id: \.self) { Text($0).tag($0) }
                 }
-                .font(.system(size: 13.5)).disabled(model.running).help(f.help)
+                .font(.system(size: 13.5)).disabled(model.running).help(model.help(f.help, changing: "this setting"))
             }
         }
     }
@@ -1014,9 +1027,9 @@ struct StoredSettingsRows: View {
             }
             .font(.system(size: 13.5)).labelsHidden()
             Button("Load") { model.setChameleon { $0.loadUserSet = name } }.buttonStyle(ChipStyle()).disabled(model.running)
-                .help("Load this set. Gain, pixel format, binning and the region come back as the camera holds them.")
+                .help(model.running ? "Stop the run to load stored settings" : "Load this set. Gain, pixel format, binning and the region come back as the camera holds them.")
             Button("Save") { confirmSave = true }.buttonStyle(ChipStyle()).disabled(model.running || !canSave)
-                .help(canSave ? "Write the camera's current settings into this set, replacing what it holds" : "The Default set is the camera's factory setting and cannot be saved")
+                .help(model.running ? "Stop the run to save settings" : canSave ? "Write the camera's current settings into this set, replacing what it holds" : "The Default set is the camera's factory setting and cannot be saved")
         }
         .alert("Save the settings to \(name)?", isPresented: $confirmSave) {
             Button("Save") { model.setAdvanced(.userSetSave(name), "Settings saved to \(name)") }
@@ -1029,7 +1042,7 @@ struct StoredSettingsRows: View {
                 ForEach(caps.userSets, id: \.self) { Text($0).tag($0) }
             }
             .font(.system(size: 13.5)).disabled(model.running)
-            .help("The stored set the camera loads when it is switched on")
+            .help(model.help("The stored set the camera loads when it is switched on", changing: "the stored set"))
         }
     }
 }

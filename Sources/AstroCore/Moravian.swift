@@ -142,6 +142,10 @@ public final class MoravianCamera: CameraBackend {
     private var expROI = (x: 0, y: 0, w: 0, h: 0, bin: 1)
     private var expBits = 16
     private var appliedBin = 0, appliedMode = -1
+    private var warnings: [String] = []                  // for the log; used on the camera queue, like the camera
+    public func takeWarnings() -> [String] { let w = warnings; warnings = []; return w }
+    /// Whether the camera gave a sensor temperature at connection. One that never does is not taken for lost.
+    private var hasTemperature = true
     private let cancelLock = NSLock()
     private var canceled = false
     private var isCanceled: Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return canceled }
@@ -248,9 +252,17 @@ public final class MoravianCamera: CameraBackend {
         let d = UserDefaults.standard
         state.readMode = k.readModes.indices.contains(d.object(forKey: prefix + "readMode") as? Int ?? -1)
             ? d.integer(forKey: prefix + "readMode") : k.defaultReadMode
-        if k.readModes.count > 0 { _ = gxccd_set_read_mode(cam, Int32(state.readMode)); appliedMode = state.readMode }
+        if k.readModes.count > 0 {
+            if gxccd_set_read_mode(cam, Int32(state.readMode)) == 0 { appliedMode = state.readMode } else {
+                // appliedMode stays unset, so the next exposure sets the mode again and reports a failure.
+                warnings.append("the saved read mode was not accepted; the next exposure tries again")
+            }
+        }
         state.gain = min(max(d.object(forKey: prefix + "gain") as? Int ?? 0, 0), k.gainMax)
-        if k.hasGain { _ = gxccd_set_gain(cam, UInt16(state.gain)) }
+        if k.hasGain, gxccd_set_gain(cam, UInt16(state.gain)) != 0 {
+            warnings.append("the saved gain \(state.gain) was not accepted; set the gain before taking frames")
+            state.gain = 0                                 // the library's own start value
+        }
         if k.hasFan, let f = d.object(forKey: prefix + "fan") as? Int { state.fan = min(max(f, 0), k.maxFan); _ = gxccd_set_fan(cam, UInt8(state.fan)) }
         if k.hasWindowHeating, let f = d.object(forKey: prefix + "heating") as? Int {
             state.windowHeating = min(max(f, 0), k.maxWindowHeating); _ = gxccd_set_window_heating(cam, UInt8(state.windowHeating))
@@ -261,6 +273,7 @@ public final class MoravianCamera: CameraBackend {
             // A cooler already pulling on the sensor was started by an earlier session.
             coolerOn = (value(Int(GV_POWER_UTILIZATION)) ?? 0) > 0.05
         }
+        hasTemperature = value(Int(GV_CHIP_TEMPERATURE)) != nil
         refreshGain()
         if k.hasGPS { state.gps = readGPS() }
         properties.adcBits = bits(forMax: int(Int(GIP_MAX_PIXEL_VALUE)) ?? 65535)
@@ -300,10 +313,11 @@ public final class MoravianCamera: CameraBackend {
     public func cooling() throws -> CoolingInfo {
         _ = try handle()
         var c = CoolingInfo()
-        guard let t = value(Int(GV_CHIP_TEMPERATURE)) else { throw CameraError("temperature: camera not answering") }
-        c.temperature = t
+        let reading = value(Int(GV_CHIP_TEMPERATURE))
+        if reading == nil, hasTemperature || mcaps.hasCooler { throw CameraError("temperature: camera not answering") }
+        c.temperature = reading
         c.canSetpoint = mcaps.hasCooler
-        guard mcaps.hasCooler else { return c }
+        guard mcaps.hasCooler, let t = reading else { return c }
         let power = mcaps.hasPowerReading ? value(Int(GV_POWER_UTILIZATION)) : nil
         c.power = power
         if let w = warmTarget, t >= w - 1.5 {
@@ -513,5 +527,5 @@ public final class MoravianCamera: CameraBackend {
         return f
     }
 
-    public func isAlive() -> Bool { cam != nil && value(Int(GV_CHIP_TEMPERATURE)) != nil }
+    public func isAlive() -> Bool { cam != nil && (!hasTemperature || value(Int(GV_CHIP_TEMPERATURE)) != nil) }
 }

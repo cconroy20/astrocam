@@ -19,7 +19,7 @@ struct MoravianOptionsPanel: View {
                         ForEach(caps.readModes.indices, id: \.self) { Text(caps.readModes[$0]).tag($0) }
                     }
                     .font(.system(size: 13.5)).disabled(model.running)
-                    .help("The camera's readout modes. They change noise, full-well depth and speed; the converter depth can change too.")
+                    .help(model.help("The camera's readout modes. They change noise, full-well depth and speed; the converter depth can change too.", changing: "the read mode"))
                 }
                 if !caps.filters.isEmpty { wheel(m) }
                 if caps.hasFan { level("Fan", m.fan, caps.maxFan, "Cooling fan speed (0 is off)") { model.setAdvanced(.moravian(.fan($0)), "Fan \($0)") } }
@@ -54,10 +54,11 @@ struct MoravianOptionsPanel: View {
             Spacer()
             if let db = m.gainDB, let x = m.gainTimes { Text(String(format: "%.1f dB, ×%.2f", db, x)).foregroundStyle(.secondary) }
         }
-        .font(.system(size: 13.5))
-        .help("The camera's gain register. The library converts it to dB and times-signal for display." + (m.electronsPerADU.map { String(format: " At this setting: %.3f electrons per count.", $0) } ?? ""))
+        .font(.system(size: 13.5)).disabled(model.running)          // a frame's header takes the gain at its end
+        .help(model.help("The camera's gain register. The library converts it to dB and times-signal for display." + (m.electronsPerADU.map { String(format: " At this setting: %.3f electrons per count.", $0) } ?? ""), changing: "the gain"))
         if caps.gainMax > 0 {
             Slider(value: Binding(get: { Double(m.gain) }, set: { model.setAdvanced(.moravian(.gain(Int($0))), "Gain \(Int($0))") }), in: 0...Double(caps.gainMax), step: 1)
+                .disabled(model.running)
         }
     }
 
@@ -69,10 +70,10 @@ struct MoravianOptionsPanel: View {
             }
             .disabled(model.running)
             Button("Reinit") { model.setAdvanced(.moravian(.rescanFilters), "Filter wheel reinitialized") }.buttonStyle(ChipStyle()).disabled(model.running)
-                .help("Reinitialize the wheel and read its filter list again")
+                .help(model.running ? "Stop the run to reinitialize the wheel" : "Reinitialize the wheel and read its filter list again")
         }
         .font(.system(size: 13.5))
-        .help("The camera's internal filter wheel. The name goes in the FILTER keyword. Names come from gxccd.ini (see the README); without one the filters are numbered.")
+        .help(model.help("The camera's internal filter wheel. The name goes in the FILTER keyword. Names come from gxccd.ini (see the README); without one the filters are numbered.", changing: "the filter"))
     }
 
     @ViewBuilder private func level(_ title: String, _ value: Int, _ maxValue: Int, _ help: String, set: @escaping (Int) -> Void) -> some View {
@@ -90,11 +91,11 @@ struct MoravianOptionsPanel: View {
         HStack(spacing: 6) {
             Text("Cooling ramp").foregroundStyle(.secondary)
             NumberField(title: "°C/min", value: Binding(get: { m.ramp }, set: { model.setAdvanced(.moravian(.ramp($0)), String(format: "Cooling ramp %.1f °C/min", $0)) }),
-                        width: 52, format: .number.precision(.fractionLength(0...1)))
+                        width: 52, format: .number.precision(.fractionLength(0...1)), minimum: 0.1, live: false)
             Text("°C/min").foregroundStyle(.secondary)
         }
         .font(.system(size: 13.5))
-        .help("The fastest the library changes the sensor temperature, for Cool and Warm Up alike")
+        .help("The fastest the library changes the sensor temperature, for Cool and Warm Up alike. Press Return to set it.")
         if let h = m.hotTemperature { Readout("Hot side", String(format: "%.1f °C", h)).help("Temperature of the cooler's hot side") }
         if let t = m.cameraTemperature { Readout("Camera inside", String(format: "%.1f °C", t)) }
         if let t = m.environmentTemperature { Readout("Air", String(format: "%.1f °C", t)).help("Ambient air temperature; Warm Up ramps the sensor to it") }

@@ -669,13 +669,17 @@ public final class AtikSDKCamera: CameraBackend {
 
     public func cooling() throws -> CoolingInfo {
         let h = try h()
-        var t: Int32 = 0
-        try check(ArtemisTemperatureSensorInfo(h, 1, &t), "temperature")
         var flags: Int32 = 0, level: Int32 = 0, lo: Int32 = 0, hi: Int32 = 0, sp: Int32 = 0
         try check(ArtemisCoolingInfo(h, &flags, &level, &lo, &hi, &sp), "cooling info")
-        return CoolingInfo(temperature: Double(t) / 100, on: flags & 0x40 != 0, warming: flags & 0x20 != 0,
+        // A camera without a cooler (bit 0) may have no temperature sensor either, which does not mean it is gone.
+        var t: Int32 = 0
+        let read = ArtemisTemperatureSensorInfo(h, 1, &t)
+        if flags & 1 != 0 { try check(read, "temperature") }
+        // After a reconnect with the cooler on, the target comes from the camera, for the frames' headers.
+        if flags & 0x40 != 0, flags & 0x20 == 0, sp != 0 { setpoint = Double(sp) / 100 }
+        return CoolingInfo(temperature: read == 0 ? Double(t) / 100 : nil, on: flags & 0x40 != 0, warming: flags & 0x20 != 0,
                            power: hi > 0 ? Double(level) / Double(hi) : nil, canSetpoint: flags & 0x10 != 0,
-                           setpoint: flags & 0x40 != 0 && flags & 0x20 == 0 && sp != 0 ? Double(sp) / 100 : setpoint,
+                           setpoint: setpoint,
                            flags: Int(flags), level: Int(level), minLevel: Int(lo), maxLevel: Int(hi))
     }
 

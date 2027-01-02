@@ -81,17 +81,20 @@ struct Segmented<T: Hashable>: View {
             ForEach(Array(options.enumerated()), id: \.offset) { i, o in
                 let on = o.0 == selection
                 if i > 0 { Rectangle().fill(Theme.rule).frame(width: 1) }
-                Text(o.1)
-                    .font(.system(size: 13.5, weight: on ? .semibold : .regular))
-                    .foregroundStyle(on ? Theme.onSelected : Theme.text)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: fill ? .infinity : nil)
-                    .background(on ? Theme.selected : Theme.chip)
-                    .opacity(unavailable[o.0] == nil ? 1 : 0.4)
-                    .contentShape(Rectangle())
-                    .onTapGesture { if unavailable[o.0] == nil { selection = o.0 } }
-                    .modifier(Tip(text: unavailable[o.0]))
+                Button { if unavailable[o.0] == nil { selection = o.0 } } label: {
+                    Text(o.1)
+                        .font(.system(size: 13.5, weight: on ? .semibold : .regular))
+                        .foregroundStyle(on ? Theme.onSelected : Theme.text)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: fill ? .infinity : nil)
+                        .background(on ? Theme.selected : Theme.chip)
+                        .opacity(unavailable[o.0] == nil ? 1 : 0.4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(BareStyle())
+                .accessibilityAddTraits(on ? .isSelected : [])
+                .modifier(Tip(text: unavailable[o.0]))
             }
         }
         .fixedSize(horizontal: !fill, vertical: true)
@@ -99,6 +102,12 @@ struct Segmented<T: Hashable>: View {
         .overlay(shape.strokeBorder(Theme.rule, lineWidth: 1))
         .opacity(enabled ? 1 : 0.4)
     }
+}
+
+/// A button that draws only its label, for controls with a look of their own. Being a button, it can be reached from the
+/// keyboard and by VoiceOver.
+struct BareStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label.opacity(configuration.isPressed ? 0.75 : 1) }
 }
 
 /// Help text on a view, only when there is some, so an outer help still shows over the rest.

@@ -56,6 +56,8 @@ import AstroCore
         await saving()
         await saveTrouble()
         await openedFile()
+        await hostileFile()
+        await subframeFields()
         await triggers()
         await binnedSource()
         await slowProcessing()
@@ -133,6 +135,60 @@ import AstroCore
     }
 
     /// External (ASTRO_SIM_TRIGGER seconds after arming) and button triggers: the start time, and the overdue clock.
+    /// Headers with control characters and with numbers out of range.
+    func hostileFile() async {
+        let m = await open()
+        m.saveFolder = dir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var meta = FrameMeta(); meta.object = "M\t51\n"
+        let f = Frame(pixels: [UInt16](repeating: 100, count: 64 * 48), width: 64, height: 48)
+        let good = FITS.data(f, meta: meta)
+        check(good.prefix(2880).allSatisfy { $0 >= 32 && $0 < 127 }, "a tab and a line break in the object name leave a valid header")
+        func patched(_ key: String, _ value: String) -> URL {
+            var d = good
+            // The card of this key, or else the blank card after END takes its place and END moves one down.
+            func card(_ s: String) -> Data { Data(s.padding(toLength: 80, withPad: " ", startingAt: 0).utf8) }
+            let text = card(key.padding(toLength: 8, withPad: " ", startingAt: 0) + "= " + value)
+            let keys = (0..<(d.count / 80)).map { String(decoding: d[(80 * $0)..<(80 * $0 + 8)], as: UTF8.self).trimmingCharacters(in: .whitespaces) }
+            if let i = keys.firstIndex(of: key) { d.replaceSubrange((80 * i)..<(80 * i + 80), with: text) }
+            else if let i = keys.firstIndex(of: "END") { d.replaceSubrange((80 * i)..<(80 * i + 160), with: text + card("END")) }
+            let url = dir.appendingPathComponent("hostile-\(key).fits")
+            try? d.write(to: url)
+            return url
+        }
+        let t0 = Date()
+        check((try? FITS.read(patched("NAXIS", "9000000000000000000"))) == nil && Date().timeIntervalSince(t0) < 1, "a file with an impossible NAXIS is refused at once")
+        for key in ["XBINNING", "XORGSUBF"] {
+            let url = patched(key, "9000000000000000000")
+            m.open(url)
+            let shown = await wait(5) { m.sourceName == url.lastPathComponent && m.stats != nil }
+            check(shown, "a file with an impossible \(key) opens: \(m.frame.map { "bin \($0.binX), origin \($0.x)" } ?? "no frame")")
+        }
+        // Each opened file gets its own sky map.
+        m.bgModel = .mesh
+        let url = dir.appendingPathComponent("plain.fits")
+        try? good.write(to: url)
+        m.open(url); _ = await wait(3) { m.bgTracker.made > 0 && m.sourceName == url.lastPathComponent }
+        await pause(0.3)
+        let made = m.bgTracker.made
+        m.open(url)
+        check(await wait(3) { m.bgTracker.made > made }, "an opened file does not reuse the sky map of the file before")
+        sessions.close(m, ask: false)
+    }
+
+    func subframeFields() async {
+        let m = await open()
+        let w = m.props?.width ?? 0, h = m.props?.height ?? 0
+        m.subframe = Subframe(x: 0, y: 0, width: w, height: h)
+        m.setSubframe(.x, 400); m.setSubframe(.y, 100)
+        check(m.subframe == Subframe(x: 400, y: 100, width: w - 400, height: h - 100), "a typed subframe position is kept and the size makes room")
+        m.setSubframe(.width, 1_000_000); m.setSubframe(.height, -5)
+        check(m.subframe == Subframe(x: 400, y: 100, width: w - 400, height: 16), "a typed subframe size stays on the sensor")
+        m.setSubframe(.x, 1_000_000)
+        check(m.subframe == m.clampedSubframe(), "the subframe fields show the region that is used: \(m.subframe)")
+        sessions.close(m, ask: false)
+    }
+
     func triggers() async {
         let keep = CameraModel.overdueAfter
         defer { CameraModel.overdueAfter = keep }

@@ -41,12 +41,16 @@ struct MultiChip: View {
     var body: some View {
         let on = sessions.multiFront
         HStack(spacing: 7) {
-            Image(systemName: "square.grid.2x2").font(.system(size: 11, weight: .medium))
-                .foregroundStyle(on ? Theme.text : Color.secondary)
-            Text("All cameras").font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1)
-                .foregroundStyle(on ? Theme.text : Color.secondary)
+            Button { sessions.showAllCameras() } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "square.grid.2x2").font(.system(size: 11, weight: .medium))
+                    Text("All cameras").font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1)
+                }
+                .foregroundStyle(on ? Theme.text : Color.secondary).contentShape(Rectangle())
+            }
+            .buttonStyle(BareStyle()).accessibilityAddTraits(on ? .isSelected : [])
             Button { sessions.closeAllCameras() } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                .buttonStyle(.plain).foregroundStyle(.secondary).help("Close this tab. No camera is touched.")
+                .buttonStyle(.plain).foregroundStyle(.secondary).help("Close this tab. No camera is touched.").accessibilityLabel("Close All cameras")
         }
         .padding(.horizontal, 12).frame(height: 30)
         .background(on ? Theme.panel : Color.clear)
@@ -177,8 +181,11 @@ struct MultiTile: View {
     private var header: some View {
         HStack(spacing: 8) {
             StatusDot(status: model.status)
-            Text(model.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
-                .lineLimit(1).truncationMode(.middle)
+            Button { sessions.activate(model) } label: {
+                Text(model.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            .buttonStyle(BareStyle())
             if let p = model.saveProblem { SaveWarning().help(p) }
             TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                 detail
@@ -187,7 +194,7 @@ struct MultiTile: View {
             Button { state.hidden.insert(model.id); if state.solo == model.id { state.solo = nil } } label: {
                 Image(systemName: "eye.slash").font(.system(size: 11))
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary).help("Hide this camera from the tab")
+            .buttonStyle(.plain).foregroundStyle(.secondary).help("Hide this camera from the tab").accessibilityLabel("Hide \(model.title)")
         }
         .padding(.horizontal, 8).frame(height: Self.headerHeight)
         .background(Theme.paper)
