@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import AstroCore
 
 /// Debug: ASTRO_TEST=checks runs the app's own logic on simulated cameras (reconnecting, saving, triggers, binned
@@ -15,7 +16,9 @@ import AstroCore
 @MainActor private final class Checks {
     let sessions: Sessions
     var failures = 0, models = 0
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("astrocam-checks-\(UUID().uuidString)")
+    /// A new folder in the temporary folder, or in ASTRO_TEST_DIR, to try another volume.
+    let dir = (ProcessInfo.processInfo.environment["ASTRO_TEST_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory)
+        .appendingPathComponent("astrocam-checks-\(UUID().uuidString)")
     init(_ s: Sessions) { sessions = s }
 
     func check(_ ok: Bool, _ what: String) {
@@ -53,6 +56,11 @@ import AstroCore
         await saving()
         await saveTrouble()
         await openedFile()
+        await triggers()
+        await binnedSource()
+        await slowProcessing()
+        await modalDialog()
+        locks()
         await quitWhileSaving()
         for i in 1...models {
             for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasPrefix("cam.checks\(i).") { UserDefaults.standard.removeObject(forKey: k) }
@@ -71,7 +79,7 @@ import AstroCore
         let back = await wait(12) { if m.wantsReattach { m.connect() }; return m.connected }
         check(back && SimulatedCamera.refusals == 0 && !m.lost, "a camera that refuses twice after a replug is taken back")
         check(m.log.filter { $0.text.hasPrefix("Could not reconnect") }.count == 1, "only the first failed try is logged")
-        sessions.close(m)
+        sessions.close(m, ask: false)
     }
 
     func saving() async {
@@ -85,7 +93,7 @@ import AstroCore
         m.save(); m.save()
         await pause(1)
         check(files(m).count == 4, "saving the frame on screen again reuses its own files")
-        sessions.close(m)
+        sessions.close(m, ask: false)
     }
 
     func saveTrouble() async {
@@ -102,7 +110,7 @@ import AstroCore
         let saved = await wait(8) { !self.files(m).isEmpty }
         check(saved, "autosave works again after it is turned on")
         m.stop()
-        sessions.close(m)
+        sessions.close(m, ask: false)
     }
 
     func openedFile() async {
@@ -121,7 +129,125 @@ import AstroCore
         m.save()
         _ = await wait(5) { self.files(m).count == 2 }
         check((try? Data(contentsOf: url)) == d && files(m).count == 2, "saving an opened file leaves the original alone: \(files(m))")
-        sessions.close(m)
+        sessions.close(m, ask: false)
+    }
+
+    /// External (ASTRO_SIM_TRIGGER seconds after arming) and button triggers: the start time, and the overdue clock.
+    func triggers() async {
+        let keep = CameraModel.overdueAfter
+        defer { CameraModel.overdueAfter = keep }
+        let m = await open()
+        if let delay = Double(ProcessInfo.processInfo.environment["ASTRO_SIM_TRIGGER"] ?? "") {
+            m.trigger = TriggerSetup(source: .external)
+            let t0 = Date()
+            m.expose()
+            _ = await wait(delay + 8) { m.frameNumber == 1 }
+            let late = m.rawFrameStart.map { $0.timeIntervalSince(t0) } ?? -1
+            check(abs(late - delay) < 0.5, String(format: "an externally triggered frame starts at the signal: %.2f s after arming, signal at %.2f s", late, delay))
+        }
+        // Overdue after 2 s in place of 60 s: the button is pressed 4 s after arming.
+        CameraModel.overdueAfter = 2
+        _ = await wait(3) { !m.running }
+        let n = m.frameNumber
+        m.trigger = TriggerSetup(source: .manual)
+        m.expose()
+        await pause(4)
+        check(m.running && m.progress.awaitingTrigger, "an armed exposure waits past the overdue time")
+        let pressed = Date()
+        m.fireTrigger()
+        _ = await wait(8) { m.frameNumber > n || !m.running }
+        check(m.frameNumber == n + 1, "a button pressed late still gives its frame")
+        check(abs((m.rawFrameStart ?? .distantPast).timeIntervalSince(pressed)) < 0.5, "its start time is the press")
+        sessions.close(m, ask: false)
+    }
+
+    /// The same star at 1x and 2x binning: the FWHM in sensor pixels and the aperture should agree.
+    func binnedSource() async {
+        let m = await open()
+        m.setAperture(12); m.setSkyInner(16); m.setSkyOuter(22)
+        m.simScene.seeing = 6
+        m.expose()
+        _ = await wait(8) { m.frame != nil && !m.running }
+        guard let f = m.frame else { check(false, "a frame for the binning check"); return }
+        // The brightest unsaturated star away from the edges.
+        var best = 0, at = CGPoint.zero
+        for y in stride(from: 60, to: f.height - 60, by: 2) { for x in stride(from: 60, to: f.width - 60, by: 2) {
+            let v = Int(f.pixels[y * f.width + x]); if v > best, v < 50000 { best = v; at = CGPoint(x: x, y: y) }
+        } }
+        m.measureStar(at: at)
+        guard let one = m.star else { check(false, "a star to measure at 1x"); return }
+        m.bin = 2
+        m.expose()
+        _ = await wait(8) { m.frame?.binX == 2 && !m.running }
+        m.measureStar(at: CGPoint(x: (one.x + 0.5) / 2 - 0.5, y: (one.y + 0.5) / 2 - 0.5))
+        guard let two = m.star else { check(false, "a star to measure at 2x"); return }
+        check(abs(two.aperture * 2 - 12) < 0.01 && abs(one.aperture - 12) < 0.01, "the aperture covers 12 sensor pixels at 1x and 2x")
+        check(abs(two.fwhm * 2 / one.fwhm - 1) < 0.2, String(format: "the FWHM agrees: %.2f sensor px at 1x, %.2f at 2x", one.fwhm, two.fwhm * 2))
+        sessions.close(m, ask: false)
+    }
+
+    /// Frames that arrive faster than the background is removed must still reach the screen.
+    func slowProcessing() async {
+        let m = await open()
+        m.expose()
+        _ = await wait(8) { m.frame != nil && !m.running }
+        guard let f = m.frame else { check(false, "a frame for the processing check"); return }
+        m.bgModel = .mesh
+        m.exposure = 60
+        m.expose()
+        var shown = 0
+        let sub = m.$frame.dropFirst().sink { _ in shown += 1 }
+        var fed = 0
+        let end = Date().addingTimeInterval(15)
+        while shown < 3, Date() < end {
+            fed += 1
+            var g = f; g.start = Date()                    // a new frame each time, every 10 ms
+            g.exposure = 0.05 + Double(fed) * 1e-6
+            m.show(g)
+            await pause(0.01)
+        }
+        check(shown >= 3, "frames keep appearing when processing is slower than the camera: \(shown) shown, \(fed) sent")
+        sub.cancel()
+        m.bgModel = .off; m.exposure = 0.05
+        m.stop()
+        sessions.close(m, ask: false)
+    }
+
+    /// A sequence goes on while a dialog is open.
+    func modalDialog() async {
+        let m = await open()
+        let window = NSPanel(contentRect: NSRect(x: 200, y: 200, width: 260, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Dialog test"
+        var n = 0
+        m.expose(loop: true)
+        // The dialog opens from a timer, as from a click. Opened from this task it would hold the main queue itself.
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            let end = Timer(timeInterval: 5, repeats: false) { _ in NSApp.stopModal() }
+            RunLoop.main.add(end, forMode: .common)
+            let begin = Timer(timeInterval: 0.1, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    n = m.frameNumber
+                    NSApp.runModal(for: window)
+                    window.orderOut(nil)
+                    n = m.frameNumber - n
+                    done.resume()
+                }
+            }
+            RunLoop.main.add(begin, forMode: .common)
+        }
+        check(n >= 2, "a loop goes on while a dialog is open: \(n) frames in 5 s")
+        m.stop()
+        sessions.close(m, ask: false)
+    }
+
+    func locks() {
+        let held = DispatchSemaphore(value: 0), free = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { DriverLock.withLock(.zwo) { held.signal(); free.wait() } }
+        held.wait()
+        let t0 = Date()
+        let busy = DriverLock.tryLock(.zwo) { 1 } == nil
+        free.signal()
+        check(busy && Date().timeIntervalSince(t0) < 0.1, "a status reading does not wait for another camera's connection")
     }
 
     /// Quits right after a frame arrives, with both files still to write.

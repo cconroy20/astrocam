@@ -21,7 +21,7 @@ final class Sessions: ObservableObject {
 
     var active: CameraModel? { tabs.first { $0.id == activeID } ?? tabs.first }
 
-    /// Auto-opened tabs stop at this many; the + menu opens more.
+    /// Cameras open by themselves while fewer than this many camera tabs are open; the + menu opens more.
     static let autoOpenLimit = 4
     private static let lastKey = "lastCamera"
 
@@ -39,7 +39,6 @@ final class Sessions: ObservableObject {
     private static let quietInterval = 5.0
     private var timer: Timer?
     private var closedByUser = Set<String>()          // devices whose tab was closed; not reopened until unplugged
-    private var autoOpened = 0
     private var simulators = 0
     private var activeSub: AnyCancellable?
     private var tabSubs: [UUID: AnyCancellable] = [:]
@@ -57,6 +56,7 @@ final class Sessions: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.scan(); self?.scanNetwork() }
         }
+        if let t = timer { RunLoop.main.add(t, forMode: .common) }
     }
 
     func rescanNow() { scan(force: true); scanNetwork(force: true) }
@@ -134,8 +134,7 @@ final class Sessions: ObservableObject {
                 if tab.wantsReattach { tab.connect(with: d) }
                 continue
             }
-            guard !closedByUser.contains(d.id), autoOpened < Self.autoOpenLimit else { continue }
-            autoOpened += 1
+            guard !closedByUser.contains(d.id), tabs.filter({ $0.device != nil }).count < Self.autoOpenLimit else { continue }
             opened.append(openTab(d))
         }
         if !opened.isEmpty, let last = UserDefaults.standard.string(forKey: Self.lastKey),
@@ -179,8 +178,7 @@ final class Sessions: ObservableObject {
                 if tab.wantsReattach { tab.connect(with: d) }         // the same camera is back: reattach, with its fresh scan entry
                 continue
             }
-            guard !closedByUser.contains(d.id), autoOpened < Self.autoOpenLimit else { continue }
-            autoOpened += 1
+            guard !closedByUser.contains(d.id), tabs.filter({ $0.device != nil }).count < Self.autoOpenLimit else { continue }
             opened.append(openTab(d))
         }
         // At launch the tab for the camera used last comes to the front.
@@ -192,6 +190,7 @@ final class Sessions: ObservableObject {
 
     private func add(_ m: CameraModel) {
         tabs.append(m)
+        m.askDisconnect = { [weak self, weak m] in if let m { self?.disconnect(m) } }
         tabSubs[m.id] = m.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         if activeID == nil { activate(m) }
     }
@@ -221,25 +220,44 @@ final class Sessions: ObservableObject {
         objectWillChange.send()
     }
 
-    /// Closing a tab disconnects only its camera.
-    func close(_ m: CameraModel) {
-        guard let i = tabs.firstIndex(where: { $0.id == m.id }) else { return }
-        var warm = false
-        if m.connected, m.cooling?.on == true {
+    /// Asks before a running exposure is cut short and before a cooled camera is let go. Returns whether to warm the
+    /// sensor, or nil when the user cancels. `verb` is Close or Disconnect.
+    private func confirmRelease(_ m: CameraModel, _ verb: String) -> Bool? {
+        if m.running {
             let alert = NSAlert()
-            alert.messageText = "The cooler is on."
-            let zwo = m.driver == .zwo
-            alert.informativeText = zwo ? "A ZWO camera has no gentle ramp that survives closing, so Cooler Off and Close switches the cooler off at once. Use Warm Up on the tab first to ramp it down, then close."
-                                        : "Warm Up and Close tells the camera to ramp the cooler down. A sudden stop from deep cooling is hard on the sensor."
-            alert.addButton(withTitle: zwo ? "Cooler Off and Close" : "Warm Up and Close")
-            alert.addButton(withTitle: "Close, Leave Cooler On")
+            alert.messageText = m.looping ? "\(m.title) is looping." : "\(m.title) is exposing."
+            alert.informativeText = "\(verb == "Close" ? "Closing the tab" : "Disconnecting") stops the run, and the frame under way is lost."
+            alert.addButton(withTitle: "Stop and \(verb)")
             alert.addButton(withTitle: "Cancel")
-            switch alert.runModal() {
-            case .alertFirstButtonReturn: warm = true
-            case .alertSecondButtonReturn: break
-            default: return
-            }
+            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         }
+        guard m.connected, m.cooling?.on == true else { return false }
+        let alert = NSAlert()
+        alert.messageText = "The cooler is on."
+        let zwo = m.driver == .zwo
+        alert.informativeText = zwo ? "A ZWO camera warms up gently only while it is connected, so Cooler Off and \(verb) switches the cooler off at once. Use Warm Up on the tab first and wait until the cooler reads off."
+                                    : "Warm Up and \(verb) tells the camera to ramp the cooler down. A sudden stop from deep cooling is hard on the sensor."
+        alert.addButton(withTitle: zwo ? "Cooler Off and \(verb)" : "Warm Up and \(verb)")
+        alert.addButton(withTitle: "\(verb), Leave Cooler On")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return true
+        case .alertSecondButtonReturn: return false
+        default: return nil
+        }
+    }
+
+    /// Releases the camera and keeps its tab.
+    func disconnect(_ m: CameraModel) {
+        guard m.connected, let warm = confirmRelease(m, "Disconnect") else { return }
+        m.disconnect(warm: warm)
+    }
+
+    /// Closing a tab disconnects only its camera. `ask: false` is for the debug checks.
+    func close(_ m: CameraModel, ask: Bool = true) {
+        guard tabs.contains(where: { $0.id == m.id }), let warm = ask ? confirmRelease(m, "Close") : false else { return }
+        // Looked up after the questions, since tabs can change while a dialog is open.
+        guard let i = tabs.firstIndex(where: { $0.id == m.id }) else { return }
         if let id = m.device?.id { closedByUser.insert(id) }
         // The tab goes at once; the camera cancels what it is doing and closes on its own queue.
         closing = closing.filter { $0.wait(timeout: .now()) != .success }

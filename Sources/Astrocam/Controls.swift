@@ -115,7 +115,7 @@ struct CameraPanel: View {
                         Readout("Bit depth", "RAW16, \(p.adcBits)-bit sensor")
                     }
                 }
-                Button("Disconnect") { model.disconnect() }.buttonStyle(ChipStyle()).disabled(model.running)
+                Button("Disconnect") { model.askDisconnect?() }.buttonStyle(ChipStyle()).disabled(model.running)
                     .help(model.running ? "Stop the \(model.looping ? "loop" : "exposure") before disconnecting" : "Release the camera so other programs can use it")
             } else {
                 Text(model.title).font(.system(size: 16.5, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.text)
@@ -176,7 +176,7 @@ struct CoolingPanel: View {
                 Spacer()
                 Button("Cool") { model.startCooling() }.buttonStyle(ChipStyle()).help("Turn the cooler on and hold the sensor at the setpoint")
                 Button("Warm Up") { model.warmUp() }.buttonStyle(ChipStyle()).disabled(!(c?.on ?? false))
-                    .help(!(c?.on ?? false) ? "The cooler is off" : model.driver == .zwo ? "Switch the cooler off" : "Ramp the cooler down gently, then switch it off")
+                    .help(!(c?.on ?? false) ? "The cooler is off" : model.driver == .zwo ? "Raise the target by 5 °C per minute, then switch the cooler off. The app must stay open." : "Ramp the cooler down gently, then switch it off")
             }
         }
     }

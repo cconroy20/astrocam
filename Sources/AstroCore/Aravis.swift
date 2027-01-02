@@ -105,6 +105,7 @@ public final class AravisCamera: CameraBackend {
     private var live = false
     var needFlush = true                         // the next acquisition starts with a frame exposed with old settings
     private var lastExposure = 0.0
+    private var staleUntil = Date.distantPast            // live frames arriving before this began before the last change of settings
     private var skip = 0                                 // frames to drop when the camera cannot report its settings per frame
     var canTrigger = false                       // software trigger available: single exposures start on command
     var triggered = false                        // the running acquisition waits for a software trigger
@@ -547,6 +548,17 @@ public final class AravisCamera: CameraBackend {
     public func settings() throws -> CameraSettings? { current }
 
     public func apply(_ s: CameraSettings) throws -> CameraSettings {
+        let before = current
+        defer { if live, current != before { settingsChanged(longest: readBack) } }
+        do { return try applyAll(s) } catch {
+            // Some of the settings may have gone through: keep what the camera holds, for the frames' headers.
+            if let held = try? readSettings() { current = held }
+            needFlush = true
+            throw error
+        }
+    }
+
+    private func applyAll(_ s: CameraSettings) throws -> CameraSettings {
         let c = try c()
         if let name = s.loadUserSet {
             // A failure is reported as a warning and the request dropped, so the caller does not repeat it.
@@ -557,7 +569,8 @@ public final class AravisCamera: CameraBackend {
             }
         }
         // An idle triggered acquisition is only kept for the next exposure: close it so every setting can change.
-        if acquiring, triggered, !exposing, pending == nil { teardown() }
+        // One armed for a button or an external trigger stays armed, and takes the settings a running sensor can take.
+        if acquiring, triggered, !exposing, pending == nil, !waitingForTrigger { teardown() }
         // These three cannot change while the sensor runs. Say so instead of dropping the change.
         if acquiring {
             if s.pixelFormat != current.pixelFormat, caps.pixelFormats.contains(s.pixelFormat) {
@@ -622,7 +635,7 @@ public final class AravisCamera: CameraBackend {
     private func loadUserSet(_ name: String) throws -> CameraSettings {
         let c = try c()
         guard caps.userSets.contains(name) else { throw CameraError("the camera has no stored setting \(name)") }
-        if acquiring, !(triggered && !exposing && pending == nil) { throw CameraError("Stop the exposure to load stored settings.") }
+        if acquiring, !(triggered && !exposing && pending == nil && !waitingForTrigger) { throw CameraError("Stop the exposure to load stored settings.") }
         teardown()
         try gcall("stored settings") { arv_camera_set_string(c, "UserSetSelector", name, $0) }
         try gcall("stored settings") { arv_camera_execute_command(c, "UserSetLoad", $0) }
@@ -655,17 +668,29 @@ public final class AravisCamera: CameraBackend {
         return try gcall("exposure") { arv_camera_get_exposure_time(c, $0) } / 1e6
     }
 
+    /// Call after a live change of exposure, gain or the like. Frames already queued were taken before it and go back to
+    /// the stream. The one under way arrives within its own exposure time; with short exposures one more is dropped, for
+    /// a camera that applies a change a frame late. `nextFrame` ignores this when frames carry their own settings.
+    private func settingsChanged(longest: Double) {
+        guard live, let s = stream else { return }
+        drainStream(s)
+        staleUntil = Date().addingTimeInterval(longest + 0.15)
+        skip = readBack < 1 ? 1 : 0
+        lastGood = Date()
+    }
+
     public func setLiveExposure(_ seconds: Double) throws -> Double {
         let old = readBack
         readBack = try setExposure(seconds)
         if live, abs(readBack - old) > 1e-9 {
             lastGood = Date()
-            if parser == nil { skip += 1 }                      // otherwise each frame says which exposure it had
+            settingsChanged(longest: max(old, readBack))
             // A frame already under way keeps the old time. Rather than wait out a long one, restart the sensor.
             if old > 0.25, readBack < old, let c = cam {
                 _ = gtry { arv_camera_abort_acquisition(c, $0) }
+                if let s = stream { drainStream(s) }
                 try gcall("start acquisition") { arv_camera_start_acquisition(c, $0) }
-                skip = 0
+                skip = 0; staleUntil = .distantPast
             }
         }
         lastExposure = readBack
@@ -961,8 +986,8 @@ public final class AravisCamera: CameraBackend {
                 guard Date().timeIntervalSince(lastGood) > 2 + 2 * readBack else { return nil }
                 warnOnce("no live frame matched the settings for 2 s (chunk \(chunkValues(b)), read back \(readBack) s, \(current.gain) dB); showing every frame")
                 chunkUntrusted = true
-            } else { lastGood = Date() }
-        } else if skip > 0 { skip -= 1; return nil }
+            } else { lastGood = Date(); skip = 0; staleUntil = .distantPast }
+        } else if Date() < staleUntil { return nil } else if skip > 0 { skip -= 1; return nil }
         return try convert(b, start: nil)
     }
 

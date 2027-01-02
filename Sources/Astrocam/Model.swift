@@ -550,6 +550,7 @@ final class CameraModel: ObservableObject {
                 let caps = cam.capabilities()
                 let adv = cam.advanced()
                 var applied: CameraSettings?
+                var settingsError: String?
                 if let k = caps.chameleon, let held = try? cam.settings() {
                     // Saved settings, kept inside what the camera accepts; the pixel format is Mono16 on the first run.
                     var want = held
@@ -563,7 +564,10 @@ final class CameraModel: ObservableObject {
                     want.reverseY = d.object(forKey: "ch.mirrorY") as? Bool ?? false
                     want.binSum = d.object(forKey: "ch.binSum") as? Bool ?? false
                     if let v = d.object(forKey: "ch.gamma") as? Double, k.hasGamma { want.gamma = v }
-                    applied = try? cam.apply(want)
+                    do { applied = try cam.apply(want) } catch {
+                        applied = (try? cam.settings()) ?? nil
+                        settingsError = error.localizedDescription
+                    }
                 }
                 if caps.zwo != nil, let d = self.defaults.object(forKey: "zwo.gain") as? Int, let o = self.defaults.object(forKey: "zwo.offset") as? Int {
                     try? cam.setGain(d, offset: o)       // a ZWO camera forgets its gain when it loses power
@@ -612,7 +616,7 @@ final class CameraModel: ObservableObject {
                 let io = try? cam.gpioState()
                 let g2 = caps.zwo != nil ? try? cam.gainState() : g
                 let temp = cam.deviceTemperature()
-                let p = cam.properties
+                let p = cam.properties, failedSetting = settingsError
                 Task { @MainActor in
                     guard !self.closed else { return }
                     self.busy = false
@@ -632,6 +636,7 @@ final class CameraModel: ObservableObject {
                     self.gpio = io ?? nil
                     if let tc = caps.trigger { self.trigger = tc.clamped(Self.loadTrigger(prefs)) } else { self.trigger = TriggerSetup() }
                     if let applied { self.cham = applied }
+                    if let e = failedSetting { self.note("Some saved settings did not go back to the camera: \(e). Check the gain and pixel format.", error: true) }
                     self.deviceTemp = temp
                     if let k = caps.chameleon {
                         self.exposure = min(max(self.exposure, k.exposureMin), k.exposureMax)
@@ -692,14 +697,17 @@ final class CameraModel: ObservableObject {
         return sn.isEmpty ? m : "\(m) · \(sn)"
     }
 
-    func disconnect() {
+    /// Set by `Sessions`: asks about a running exposure or cooler, then disconnects.
+    var askDisconnect: (() -> Void)?
+
+    func disconnect(warm: Bool = false) {
         guard connected else { return }
         stop()
-        releaseCamera()
+        releaseCamera(warm: warm)
         note("Disconnected.")
     }
 
-    private func releaseCamera() {
+    private func releaseCamera(warm: Bool = false) {
         statusTimer?.invalidate(); statusTimer = nil
         statusFailures = 0
         connected = false
@@ -707,7 +715,7 @@ final class CameraModel: ObservableObject {
         deviceTemp = nil; fps = nil
         let cam = holder.take().map(CameraRef.init)
         cam?.cam.cancel()
-        cameraQueue.async { if let cam { Self.teardown(cam.cam, warm: false) } }
+        cameraQueue.async { if let cam { Self.teardown(cam.cam, warm: warm) } }
     }
 
     /// Ends whatever the camera does and closes it. Runs on the camera queue.
@@ -782,6 +790,7 @@ final class CameraModel: ObservableObject {
         statusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshStatus() }
         }
+        if let t = statusTimer { RunLoop.main.add(t, forMode: .common) }      // keeps going while a menu or dialog is open
         refreshStatus()
     }
 
@@ -794,10 +803,12 @@ final class CameraModel: ObservableObject {
             guard let cam = self.camera else { return }
             let driver = cam.properties.driver
             if driver == .aravis {
-                let (alive, t) = DriverLock.withLock(driver) { () -> (Bool, Double?) in
+                // While another camera of this make connects or closes, skip this reading: waiting would hold up this
+                // camera's frames, which come through the same queue.
+                guard let (alive, t) = DriverLock.tryLock(driver, { () -> (Bool, Double?) in
                     let a = cam.isAlive()
                     return (a, a ? cam.deviceTemperature() : nil)
-                }
+                }) else { return }
                 let warnings = cam.takeWarnings()
                 let lost = cam.droppedFrames
                 Task { @MainActor in
@@ -811,11 +822,11 @@ final class CameraModel: ObservableObject {
                 }
                 return
             }
-            let result = DriverLock.withLock(driver) { Result { () -> CoolingInfo in
+            guard let result = DriverLock.tryLock(driver, { Result { () -> CoolingInfo in
                 var c = try cam.cooling()
                 if c.on, c.setpoint == nil { c.setpoint = (cam as? ZWOCamera)?.appliedSetpoint }
                 return c
-            } }
+            } }) else { return }
             let lost = cam.droppedFrames
             Task { @MainActor in
                 if self.dropped != lost { self.dropped = lost }
@@ -853,7 +864,7 @@ final class CameraModel: ObservableObject {
     }
 
     func warmUp() {
-        onCamera("Warm up", { try $0.warmUp() }) { self.note(self.driver == .zwo ? "Cooler switched off." : "Warming up: the cooler ramps down and then switches off."); self.refreshStatus() }
+        onCamera("Warm up", { try $0.warmUp() }) { self.note(self.driver == .zwo ? "Warming up by 5 °C per minute, then the cooler switches off. Keep the app open and the camera powered until the cooler reads off." : "Warming up: the cooler ramps down and then switches off."); self.refreshStatus() }
     }
 
     // MARK: - Gain and readout
@@ -911,15 +922,26 @@ final class CameraModel: ObservableObject {
                     let back = try cam.apply(want)
                     Task { @MainActor in self.cham = back }
                 } catch {
-                    Task { @MainActor in self.note("Camera setting: \(error.localizedDescription)", error: true) }
+                    // Show what the camera holds, since part of the change may have gone through.
+                    let held = try? cam.settings()
+                    Task { @MainActor in
+                        if let held { self.cham = held }
+                        self.note("Camera setting: \(error.localizedDescription)", error: true)
+                    }
                 }
             }
         }
     }
 
+    /// The exposure the wait for the next live frame allows for.
+    private var liveWait = 0.0
+
     /// A new exposure time during a live stream.
     private func setLiveExposure() {
-        let e = exposure
+        let e = exposure, old = exposureSettings?.exposure ?? e
+        exposureSettings?.exposure = e
+        // A frame already under way may still have the old time, and one more may be dropped after the change.
+        liveWait = 2 * max(old, e)
         onCamera("Exposure", { _ = try $0.setLiveExposure(e) })
     }
 
@@ -1082,6 +1104,7 @@ final class CameraModel: ObservableObject {
         NSApp.keyWindow?.makeFirstResponder(nil)          // end typing, so a field shows the value used
         if exposure < minExposure { exposure = minExposure }
         looping = loop
+        lastError = false
         running = true
         stopRequested = false
         runID += 1
@@ -1112,6 +1135,7 @@ final class CameraModel: ObservableObject {
         let sub = useSubframe ? clampedSubframe() : nil
         let b = min(max(bin, 1), maxBin)
         exposureSettings = (kind: frameType, exposure: secs, bin: b, sub: sub)
+        liveWait = secs
         let id = runID
         progress = ExposureProgress(phase: .exposing, remaining: secs)
         exposureStarted = Date()
@@ -1140,7 +1164,7 @@ final class CameraModel: ObservableObject {
                 Task { @MainActor in
                     guard self.runID == id, self.running else { return }
                     if let f { self.receivedLive(f) } else if let t = self.exposureStarted,
-                                                              Date().timeIntervalSince(t) > (self.exposureSettings?.exposure ?? 0) + 60 {
+                                                              Date().timeIntervalSince(t) > self.liveWait + Self.overdueAfter {
                         self.note("The camera sent no frame for 60 s. Check the cable and try Loop again.", error: true)
                         self.lastError = true
                         self.stop()
@@ -1160,7 +1184,9 @@ final class CameraModel: ObservableObject {
         }
     }
 
-        private func receivedLive(_ f: Frame) {
+    private func receivedLive(_ f: Frame) {
+        liveWait = exposureSettings?.exposure ?? exposure
+        if lastError { lastError = false }
         frameNumber += 1
         sequenceDone += 1
         sourceName = ""
@@ -1230,6 +1256,7 @@ final class CameraModel: ObservableObject {
                 Task { @MainActor in
                     guard self.runID == id, self.running else { return }
                     self.exposureStarted = Date()
+                    self.armed = hasTrigger && trig.source != .software
                     self.progress = ExposureProgress(phase: .exposing, remaining: settings.exposure)
                     self.startPolling()
                 }
@@ -1257,21 +1284,33 @@ final class CameraModel: ObservableObject {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
             Task { @MainActor in self.pollExposure() }
         }
+        if let t = pollTimer { RunLoop.main.add(t, forMode: .common) }        // keeps going while a menu or dialog is open
     }
+
+    /// True from arming a button or external trigger until the exposure is seen to start.
+    private var armed = false
+    /// Seconds past the exposure's end before a missing frame ends the run.
+    static var overdueAfter = 60.0
 
     private func pollExposure() {
         guard running, !finishing else { return }
         let id = runID
         cameraQueue.async {
             guard let cam = self.camera else { return }
-            let p = cam.poll()
+            let p = cam.poll(), now = Date()
             Task { @MainActor in
                 guard self.runID == id, self.running, !self.finishing else { return }
                 self.progress = p
+                if self.armed, !p.awaitingTrigger, p.phase != .error {
+                    // The trigger came since the last poll: the exposure, and the wait for its frame, count from here.
+                    // A frame already past its exposure began that much earlier.
+                    self.armed = false
+                    self.exposureStarted = p.phase == .exposing ? now : now.addingTimeInterval(-(self.exposureSettings?.exposure ?? 0))
+                }
                 if p.ready { self.collectFrame(); return }
                 // A camera that stops answering, or a frame long overdue, ends the run.
                 self.pollErrors = p.phase == .error ? self.pollErrors + 1 : 0
-                let overdue = !p.awaitingTrigger && self.exposureStarted.map { Date().timeIntervalSince($0) > (self.exposureSettings?.exposure ?? 0) + 60 } ?? false
+                let overdue = !p.awaitingTrigger && self.exposureStarted.map { Date().timeIntervalSince($0) > (self.exposureSettings?.exposure ?? 0) + Self.overdueAfter } ?? false
                 if self.pollErrors >= 30 || overdue {
                     self.note(overdue ? "The camera sent no frame within 60 s of the exposure's end. Check the cable and try Expose again." :
                                         "The camera stopped answering. Check the cable and the 12 V supply, then try again.", error: true)
@@ -1287,7 +1326,7 @@ final class CameraModel: ObservableObject {
         finishing = true
         pollTimer?.invalidate(); pollTimer = nil
         let temp = cooling?.temperature
-        let started = exposureStarted ?? Date()
+        let started = exposureStarted, external = caps?.trigger != nil && trigger.source == .external
         let id = runID
         cameraQueue.async {
             guard let cam = self.camera else { return }
@@ -1296,8 +1335,13 @@ final class CameraModel: ObservableObject {
                 f.gain = try? cam.gainState()
                 f.speed = try? cam.readoutSpeed()
                 f.temperature = temp
-                
-                f.start = started
+                // Each driver stamps the start of an exposure it began itself. With an external trigger the camera does
+                // not say when the signal came, so the start is worked out here (by the driver for Aravis cameras),
+                // unless the camera has a GPS time.
+                if external, f.moravian?.gpsStamped != true {
+                    f.startEstimated = true
+                    if cam.properties.driver != .aravis, let started { f.start = started }
+                }
                 Task { @MainActor in if self.runID == id { self.received(f) } }
             } catch {
                 Task { @MainActor in
@@ -1349,6 +1393,9 @@ final class CameraModel: ObservableObject {
         process()
     }
 
+    /// The start time of the newest frame.
+    var rawFrameStart: Date? { rawFrame?.start }
+
     /// Redoes the background on the current frame after a change of its settings.
     private func reprocess() { process() }
 
@@ -1375,8 +1422,15 @@ final class CameraModel: ObservableObject {
             let s = ImageStats.compute(out)
             Task { @MainActor in
                 self.processing = false
-                // A newer frame or a change of settings supersedes this result.
-                if !self.processPending && self.rawSerial == serial && self.bgModel == model {
+                // A change of settings supersedes this result. During a run a newer frame does not: when frames come
+                // faster than they are processed, each finished one is shown and the newest is taken next.
+                let sameSettings = self.bgModel == model && Int(self.bgBox) == box && self.bgFilter == filter && self.bgShowModel == showModel
+                let newer = self.rawSerial != serial
+                if sameSettings, newer, self.running, self.sourceName.isEmpty {
+                    self.bgSummary = est
+                    self.adopt(out, stats: s, from: serial)
+                    self.process()
+                } else if sameSettings, !newer, !self.processPending {
                     self.processingBackground = false
                     self.bgSummary = est
                     self.adopt(out, stats: s, from: serial)
@@ -1416,7 +1470,7 @@ final class CameraModel: ObservableObject {
         // gets the frame as displayed.
         for k in pngWaiting.keys.sorted() where k <= serial {
             guard let g = pngWaiting.removeValue(forKey: k) else { continue }
-            if k == serial { if !sameRaw { save(g, only: .png, auto: true) } } else { save(g, only: .png, auto: true) }
+            if k == serial { if !sameRaw { save(g, only: .png, auto: true, displayed: f) } } else { save(g, only: .png, auto: true) }
         }
         // A log hook runs with its own frame's statistics; the hook of a frame replaced before it was shown is dropped.
         for k in adoptHooks.keys where k <= serial {
@@ -1546,7 +1600,11 @@ final class CameraModel: ObservableObject {
     private func remeasureStar(resetHistory: Bool, replaceLast: Bool = false) {
         if resetHistory { starHistory = [] }
         guard let f = frame, let p = starTarget else { star = nil; return }
-        let m = StarMeter.measure(f, x: p.x, y: p.y, aperture: apertureRadius, skyInner: skyInner, skyOuter: skyOuter)
+        // The radii are in sensor pixels and the measurement is in frame pixels. The annulus keeps a width of at least
+        // 2 frame pixels, to hold enough of them for a median.
+        let bin = Double(f.binX), inner = skyInner / bin
+        let m = StarMeter.measure(f, x: p.x, y: p.y, aperture: apertureRadius / bin, skyInner: inner,
+                                  skyOuter: max(skyOuter / bin, inner + 2), gain: f.egain ?? 1)
         star = m
         guard let m else { return }
         starTarget = CGPoint(x: m.x, y: m.y)          // follow the star from frame to frame
@@ -1626,7 +1684,8 @@ final class CameraModel: ObservableObject {
     }
 
     /// `last` marks a save made as the tab closes, which is never skipped for a busy disk.
-    func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false, last: Bool = false) {
+    func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false, last: Bool = false,
+              displayed: Frame? = nil) {
         guard let f = f ?? rawFrame else { return }
         if !auto { NSApp.keyWindow?.makeFirstResponder(nil) }     // end typing, so the name shows what is used
         if auto {
@@ -1642,7 +1701,7 @@ final class CameraModel: ObservableObject {
             autosavePending += est
         }
         // The PNG shows the frame as displayed, background removal included.
-        let shown = rawFrame?.start == f.start && shownRawSerial == rawSerial ? (frame ?? f) : f
+        let shown = displayed ?? (rawFrame?.start == f.start && shownRawSerial == rawSerial ? (frame ?? f) : f)
         let base = folder(for: f).appendingPathComponent(fileName(for: f))
         // The same frame may be saved again over its own file, and over no other.
         let owner = !auto && !sourceName.isEmpty ? tabKey + openedID : tabKey + "\(f.start.timeIntervalSinceReferenceDate)"

@@ -253,7 +253,8 @@ final class CanvasView: NSView {
     private func dragRing(to p: CGPoint) {
         guard let i = ringDrag, let m = model, let s = m.star else { return }
         let q = toImage(p)
-        let r = (hypot(q.x - (s.x + 0.5), q.y - (s.y + 0.5)) * 2).rounded() / 2
+        let bin = CGFloat(m.frame?.binX ?? 1)                     // the radii are kept in sensor pixels
+        let r = (hypot(q.x - (s.x + 0.5), q.y - (s.y + 0.5)) * bin * 2).rounded() / 2
         switch i {
         case 0: m.setAperture(r)
         case 1: m.setSkyInner(r)

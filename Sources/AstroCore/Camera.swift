@@ -343,6 +343,8 @@ public struct Frame: Sendable {
     public let x: Int, y: Int, binX: Int, binY: Int     // subframe origin in unbinned pixels
     public var exposure = 0.0                            // seconds, as the camera reports it
     public var start = Date()
+    /// The start was worked out from when a trigger was noticed or the frame arrived, good to a few tenths of a second.
+    public var startEstimated = false
     public var kind: FrameKind = .light
     /// Position in the run that made it (1-based, 0 when unknown) and the run's length (0 for a loop or when unknown).
     public var runIndex = 0, runCount = 0

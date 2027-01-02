@@ -13,6 +13,8 @@ import AstroCore
 //   astrocheck net              list the cameras a network broadcast finds (GigE Vision), with the time it took
 //   astrocheck trigger S N      N software-triggered single exposures of S seconds, with the time of each
 //   astrocheck armed            the trigger caps, then a button trigger, an external trigger that never comes (canceled), and Software again
+//   astrocheck change           Aravis: changes gain and exposure during a live stream and while armed for a trigger, and
+//                               checks that the first frame after each change was taken with the new settings
 //   astrocheck cancel           start a long exposure and a live stream, cancel each, and time how fast it returns
 //   astrocheck sim [FILE]       run the simulated camera, check the FITS round trip and star measurement
 // Set ASTRO_CAMERA=N to choose camera N from the list for every command. Set ASTRO_NETWORK=1 to add GigE Vision
@@ -126,6 +128,49 @@ do {
         let f = try run(cam, seconds: 0.05)
         describe(f)
         print("software exposure after the others works, trigger \(f.trigger ?? "-")")
+        for w in cam.takeWarnings() { print("warning: \(w)") }
+    case "change":
+        let (_, cam) = try pick()
+        defer { cam.close(); Devices.shutdown() }
+        guard var s = try cam.settings() else { print("not an Aravis camera"); break }
+        func live() throws -> Double {
+            let end = Date().addingTimeInterval(5)
+            while Date() < end { if let f = try cam.nextFrame(timeout: 0.2) { return ImageStats.compute(f).mean } }
+            throw CameraError("no live frame in 5 s")
+        }
+        // The mean of the first frame after a change, next to the mean once the stream has settled and before the change.
+        func step(_ what: String, _ change: () throws -> Void) throws {
+            let before = try live()
+            try change()
+            let first = try live()
+            for _ in 0..<5 { _ = try live() }
+            let settled = try live()
+            let ok = abs(first - settled) < 0.2 * abs(settled - before)
+            print(String(format: "%@  %@: mean %.1f before, %.1f in the first frame after, %.1f settled", ok ? "PASS" : "FAIL", what, before, first, settled))
+        }
+        s.gain = 0
+        s = try cam.apply(s)
+        try cam.startLive(exposure: 0.02, bin: 1, subframe: nil)
+        Thread.sleep(forTimeInterval: 0.3)
+        try step("gain up") { s.gain = 6; s = try cam.apply(s) }
+        Thread.sleep(forTimeInterval: 0.3)                     // lets frames queue, as with a busy app
+        try step("gain down") { s.gain = 0; s = try cam.apply(s) }
+        Thread.sleep(forTimeInterval: 0.3)
+        try step("exposure up") { _ = try cam.setLiveExposure(0.2) }
+        Thread.sleep(forTimeInterval: 0.3)
+        try step("exposure down") { _ = try cam.setLiveExposure(0.02) }
+        cam.stopLive()
+        guard cam.capabilities().trigger != nil else { break }
+        try cam.setTrigger(TriggerSetup(source: .manual))
+        try cam.begin(exposure: 0.05, kind: .light, bin: 1, subframe: nil)
+        s.gain = 3; s = try cam.apply(s)
+        print((cam.poll().awaitingTrigger ? "PASS" : "FAIL") + "  still armed after a gain change")
+        try cam.sendSoftTrigger()
+        let t0 = Date()
+        while !cam.poll().ready, Date().timeIntervalSince(t0) < 5 { Thread.sleep(forTimeInterval: 0.005) }
+        let f = try? cam.finish()
+        print((f != nil ? "PASS" : "FAIL") + "  the trigger gives a frame, gain \(f?.gainDB ?? -1) dB")
+        try cam.setTrigger(TriggerSetup())
         for w in cam.takeWarnings() { print("warning: \(w)") }
     case "cancel":
         let (_, cam) = try pick()

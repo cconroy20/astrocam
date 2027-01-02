@@ -53,13 +53,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch what {
         case "closeconnect":
             after(0.5) {
-                let t0 = Date(); self.sessions.close(m); report(t0, "close during connect")
+                let t0 = Date(); self.sessions.close(m, ask: false); report(t0, "close during connect")
                 after(1.0) { print("open simulated cameras after 1 s: \(SimulatedCamera.openCount), tabs \(self.sessions.tabs.count)"); fflush(stdout); exit(0) }
             }
         case "closeexposure":
             after(1.0) { m.exposure = 0.1; m.expose() }
             after(3.0) {
-                let t0 = Date(); self.sessions.close(m); report(t0, "close during exposure")
+                let t0 = Date(); self.sessions.close(m, ask: false); report(t0, "close during exposure")
                 after(1.0) { print("open simulated cameras after 1 s: \(SimulatedCamera.openCount)"); fflush(stdout); exit(0) }
             }
         case "stopdownload":
@@ -735,7 +735,7 @@ struct AstrocamApp: App {
                 Button("Scan for Cameras") { sessions.rescanNow() }
                 Toggle("Look for Network (GigE) Cameras", isOn: Binding(get: { sessions.networkEnabled }, set: { sessions.setNetwork($0) }))
                 Button("Connect by IP Address…") { sessions.promptForAddress() }
-                Button("Disconnect") { sessions.active?.disconnect() }
+                Button("Disconnect…") { if let m = sessions.active { sessions.disconnect(m) } }
             }
             ImageCommands(sessions: sessions)
         }

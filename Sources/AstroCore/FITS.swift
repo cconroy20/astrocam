@@ -105,11 +105,11 @@ public enum FITS {
             FITSCard("BZERO", .int(32768), "data are unsigned 16-bit"),
             FITSCard("BSCALE", .int(1)),
             FITSCard("ROWORDER", .string("TOP-DOWN"), "first row is the top of the image"),
-            FITSCard("DATE-OBS", .string(utc.string(from: f.start)), "UTC at exposure start"),
+            FITSCard("DATE-OBS", .string(utc.string(from: f.start)), f.startEstimated ? "UTC at start, estimated from the trigger" : "UTC at exposure start"),
             FITSCard("DATE-END", .string(utc.string(from: f.start.addingTimeInterval(f.exposure))), "UTC at exposure end"),
             FITSCard("MJD-OBS", .double(f.start.timeIntervalSince1970 / 86400 + 40587, 6), "Modified Julian Date at exposure start"),
             FITSCard("DATE", .string(utcSeconds.string(from: Date())), "UTC, file written"),
-            FITSCard("EXPTIME", .double(f.exposure, 4), "s"),
+            FITSCard("EXPTIME", .double(f.exposure, 6), "s"),
             FITSCard("IMAGETYP", .string(f.kind.imageType), "frame type"),
         ]
         if f.runIndex > 0 { c.append(FITSCard("FRAMENUM", .int(f.runIndex), "frame number in this run, from 1")) }
@@ -176,7 +176,7 @@ public enum FITS {
             if !m.readMode.isEmpty { c.append(FITSCard("READMODE", .string(m.readMode), "camera read mode")) }
             if let t = m.hotTemperature { c.append(FITSCard("HOTTEMP", .double(t, 1), "C, cooler hot side")) }
             c += [FITSCard("FANSPEED", .int(m.fan), "cooling fan setting"), FITSCard("WINDHEAT", .int(m.windowHeating), "window heating setting")]
-            if m.triggered { c.append(FITSCard("TRIGGER", .bool(true), "exposure started by the trigger port")) }
+            if m.triggered, f.trigger == nil { c.append(FITSCard("TRIGGER", .bool(true), "exposure started by the trigger port")) }
             if m.gpsStamped { c.append(FITSCard("TIMESYS", .string("UTC"), "DATE-OBS comes from the camera's GPS")) }
         }
         if meta.plateScale > 0 {

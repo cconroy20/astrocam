@@ -537,7 +537,7 @@ public final class SimulatedCamera: CameraBackend {
     }
 
     public func finish() throws -> Frame {
-        guard started != nil else { throw CameraError("no exposure to read") }
+        guard let began = started else { throw CameraError("no exposure to read") }
         if slowSeconds > 0, !canceled.sleep(slowSeconds) { started = nil; throw CameraError("canceled") }
         started = nil
         stepTemperature()
@@ -608,6 +608,7 @@ public final class SimulatedCamera: CameraBackend {
         let r = averageBin(out, width: g.w, height: g.h, k: k)
         let kb = r.width == g.w ? 1 : k
         var f = Frame(pixels: r.pixels, width: r.width, height: r.height, x: s.x, y: s.y, binX: kb, binY: kb)
+        f.start = began
         f.exposure = length
         f.kind = kind
         f.camera = properties

@@ -51,7 +51,9 @@ struct ProfileView: View {
         .onChange(of: logScale) { _, _ in xLo = nil; xHi = nil; yLo = nil; yHi = nil }
     }
 
-    private var scale: Double { model.unitPerPixel ?? 1 }
+    private var bin: Double { Double(model.frame?.binX ?? 1) }
+    /// The chosen unit per frame pixel: measurements are in frame pixels, which binning makes larger than the sensor's.
+    private var scale: Double { (model.unitPerPixel ?? 1) * bin }
     private var unit: String { (model.unitPerPixel == nil ? LengthUnit.px : model.units).label }
 
     // MARK: - Ranges
@@ -93,7 +95,7 @@ struct ProfileView: View {
 
     /// Mean radius and mean value in rings `binWidth` sensor pixels wide.
     private func bins(_ pts: [(r: Double, v: Double)]) -> [(r: Double, v: Double)] {
-        let w = Swift.max(binWidth, 0.25)
+        let w = Swift.max(binWidth, 0.25) / bin
         var sums: [Int: (r: Double, v: Double, n: Int)] = [:]
         for p in pts {
             let k = Int(p.r / w)
@@ -111,7 +113,7 @@ struct ProfileView: View {
 
     private func header(_ m: StarMeasurement) -> some View {
         HStack(spacing: 20) {
-            stat("FWHM", model.length(m.fwhm, decimals: 2))
+            stat("FWHM", model.length(m.fwhm * bin, decimals: 2))
             stat("Peak", String(format: "%.0f", m.peak), tint: m.saturated ? Theme.warn : nil)
             stat("Sky", String(format: "%.0f ± %.1f", m.sky, m.skyNoise))
             stat("S/N", String(format: "%.0f", m.snr))

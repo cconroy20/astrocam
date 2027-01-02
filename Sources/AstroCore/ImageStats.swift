@@ -84,9 +84,10 @@ public struct StarMeasurement: Sendable {
 public enum StarMeter {
     /// Measures the star nearest (x, y): finds the brightest pixel within `search` pixels, takes the sky
     /// from an annulus, iterates a centroid and returns FWHM and HFD. Returns nil when nothing stands out
-    /// above the sky noise.
+    /// above the sky noise. The radii are in frame pixels. `gain` is electrons per count, for the source's share of the
+    /// noise; 1 when the camera does not give it.
     public static func measure(_ f: Frame, x: Double, y: Double, search: Int = 15, aperture: Double = 12,
-                               skyInner: Double = 16, skyOuter: Double = 22) -> StarMeasurement? {
+                               skyInner: Double = 16, skyOuter: Double = 22, gain: Double = 1) -> StarMeasurement? {
         let aperture = Swift.max(aperture, 1)
         let skyInner = Swift.max(skyInner, aperture), skyOuter = Swift.max(skyOuter, skyInner + 1)
         func v(_ px: Int, _ py: Int) -> Double? { f.realValue(px, py) }
@@ -154,7 +155,8 @@ public enum StarMeter {
                 run += p.f
                 if run >= total / 2 { m.hfd = 2 * p.r; break }
             }
-            m.snr = m.flux / (m.skyNoise * Double(samples.count).squareRoot() + (Swift.max(m.flux, 0)).squareRoot())
+            // Sky noise in the aperture and the source's photon noise, added in quadrature.
+            m.snr = m.flux / (m.skyNoise * m.skyNoise * Double(samples.count) + Swift.max(m.flux, 0) / (gain > 0 ? gain : 1)).squareRoot()
             if moved < 0.05 { break }
         }
         m.x = cx; m.y = cy

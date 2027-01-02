@@ -236,6 +236,8 @@ struct BoxPanel: View {
                     Button("Stats") { showStats.toggle() }.buttonStyle(ChipStyle(selected: showStats))
                         .help("A histogram of the counts in the box, with its statistics")
                         .popover(isPresented: $showStats, arrowEdge: .leading) { BoxStatsPopover(model: model) }
+                    Button("Use as Subframe") { model.useBoxAsSubframe() }.buttonStyle(ChipStyle()).disabled(model.running || !model.connected)
+                        .help(model.running ? "Stop the run first" : !model.connected ? "Connect the camera first" : "Read out only this part of the sensor from the next exposure on. Subframe, in Exposure, switches back to the full frame.")
                     Button("Clear") { showStats = false; model.box = nil }.buttonStyle(ChipStyle())
                 }
             }

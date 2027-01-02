@@ -11,6 +11,19 @@ The stability changes of 2026-12-30 (commits 7d99b7b to 7544b36) were checked wi
 - Autosave of FITS and PNG during a loop writes one PNG for each FITS file.
 - A dark on each camera: IMAGETYP, file name and the cap-the-lens note.
 
+## Audit fixes (2027-01-02, simulator and fake GigE camera only so far)
+
+- Replug each camera with its power on and off. If the first try fails, the log says so once and the tab reconnects by itself.
+- Leave a loop or a long sequence running with the Mac idle for an hour. The Mac does not sleep and no frame is missing.
+- Start a cooled ZWO's Warm Up: the setpoint rises by 5 °C per minute, and the cooler reads off at the end.
+- mvBlueCOUGAR-X and Chameleon, Loop with autosave: change the gain and the exposure. The first files after each change have the brightness that matches their header. The picture pauses briefly on the COUGAR.
+- mvBlueCOUGAR-X and Chameleon, Button trigger: change the gain while the camera waits. Trigger Now still gives a frame.
+- Atik, ZWO and Moravian, External trigger: wait more than a minute before the signal. The frame arrives, and DATE-OBS is the time of the signal.
+- ZWO, Button trigger: wait more than a minute before Trigger Now.
+- Loop on the ZWO at full frame with Mesh background: the picture keeps updating.
+- Save a frame to an external exFAT drive.
+- Connect one camera while another of the same make loops, and while another is unplugged: the loop does not pause.
+
 ## Two cameras of the same make
 
 - Two tabs of the same make loop at once without errors.
@@ -110,7 +123,7 @@ Still to run:
 - Connect by IP address to an address on another subnet: the tab explains the subnet mismatch.
 - Packet size with MTU 9000 on the adapter. Run `astrocheck live 0.01 300` and watch the resent and missing counts and the frame rate.
 - The software-triggered exposure at 1 ms, 100 ms and 5 s, and a 5 s exposure canceled at 1 s.
-- A change of exposure or gain during live view drops one frame. The next frame shows the new setting.
+- A change of exposure or gain during live view drops the frames taken before it. The next frame shows the new setting.
 - The unit and range of the gain and the black level, and whether binning needs equal x and y.
 - Region, binning, stored settings and triggers.
 

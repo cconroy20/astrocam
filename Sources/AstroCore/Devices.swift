@@ -17,6 +17,13 @@ public enum DriverLock {
         l.lock(); defer { l.unlock() }
         return try body()
     }
+    /// Runs `body` only when the lock is free; nil when another thread holds it.
+    public static func tryLock<T>(_ d: CameraDriver, _ body: () throws -> T) rethrows -> T? {
+        guard let l = of(d) else { return try body() }
+        guard l.try() else { return nil }
+        defer { l.unlock() }
+        return try body()
+    }
 }
 
 /// The camera libraries behind one list. Each scan asks every library; a library that finds nothing, or fails,
