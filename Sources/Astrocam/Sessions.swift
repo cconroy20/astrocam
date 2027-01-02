@@ -34,6 +34,7 @@ final class Sessions: ObservableObject {
     private var lastScan = Date.distantPast
     private let scanGroup = DispatchGroup()               // enters while a scan runs on scanQueue
     private var closing: [DispatchGroup] = []             // cameras of closed tabs still closing
+    private var closingSaves: [DispatchGroup] = []        // saves of closed tabs still being written
     /// Seconds between scans while every tab's camera is present; a missing camera is looked for every 2 s.
     private static let quietInterval = 5.0
     private var timer: Timer?
@@ -130,7 +131,7 @@ final class Sessions: ObservableObject {
         var opened: [CameraModel] = []
         for d in found {
             if let tab = tabs.first(where: { $0.device?.id == d.id || ($0.device?.network == true && $0.device?.address == d.address) }) {
-                if tab.lost, !tab.busy { tab.connect(with: d) }
+                if tab.wantsReattach { tab.connect(with: d) }
                 continue
             }
             guard !closedByUser.contains(d.id), autoOpened < Self.autoOpenLimit else { continue }
@@ -175,7 +176,7 @@ final class Sessions: ObservableObject {
         var opened: [CameraModel] = []
         for d in found {
             if let tab = tabs.first(where: { $0.device?.id == d.id }) {
-                if tab.lost, !tab.busy { tab.connect(with: d) }       // the same camera is back: reattach, with its fresh scan entry
+                if tab.wantsReattach { tab.connect(with: d) }         // the same camera is back: reattach, with its fresh scan entry
                 continue
             }
             guard !closedByUser.contains(d.id), autoOpened < Self.autoOpenLimit else { continue }
@@ -204,9 +205,9 @@ final class Sessions: ObservableObject {
     }
 
     @discardableResult
-    func openSimulator(scene: SimSceneKind? = nil) -> CameraModel {
+    func openSimulator(scene: SimSceneKind? = nil, key: String? = nil) -> CameraModel {
         simulators += 1
-        let m = CameraModel(device: nil, key: "sim\(simulators)", title: simulators == 1 ? "Simulated camera" : "Simulated camera \(simulators)", scene: scene)
+        let m = CameraModel(device: nil, key: key ?? "sim\(simulators)", title: simulators == 1 ? "Simulated camera" : "Simulated camera \(simulators)", scene: scene)
         add(m)
         activate(m)
         if shuttingDown { m.shutdown(warm: false) } else { m.connect() }
@@ -242,7 +243,10 @@ final class Sessions: ObservableObject {
         if let id = m.device?.id { closedByUser.insert(id) }
         // The tab goes at once; the camera cancels what it is doing and closes on its own queue.
         closing = closing.filter { $0.wait(timeout: .now()) != .success }
-        closing.append(m.shutdown(warm: warm))
+        closingSaves = closingSaves.filter { $0.wait(timeout: .now()) != .success }
+        let ends = m.shutdown(warm: warm)
+        closing.append(ends.camera)
+        closingSaves.append(ends.saves)
         tabSubs[m.id] = nil
         tabs.remove(at: i)
         if activeID == m.id { activeID = tabs.isEmpty ? nil : tabs[min(i, tabs.count - 1)].id }
@@ -257,18 +261,24 @@ final class Sessions: ObservableObject {
     /// is waited on for at most 5 s in all, so quitting never hangs on a camera that does not answer. The
     /// libraries are shut down only when every camera closed and no scan runs. The waits and the library
     /// shutdown (Atik's alone takes 0.8 s) run off the main thread; `done` runs on main when all of it ends.
+    /// Frames still being written get up to 60 s more, since a large PNG on a slow disk takes several seconds.
     func shutdownAll(warm: Bool, done: @escaping @MainActor () -> Void) {
         shuttingDown = true
         timer?.invalidate()
-        var groups = closing
-        for m in tabs { groups.append(m.shutdown(warm: warm && m.cooling?.on == true)) }
+        var groups = closing, saves = closingSaves
+        for m in tabs {
+            let ends = m.shutdown(warm: warm && m.cooling?.on == true)
+            groups.append(ends.camera); saves.append(ends.saves)
+        }
         groups.append(scanGroup)
-        let all = groups
+        let all = groups, writing = saves
         DispatchQueue.global(qos: .userInitiated).async {
             let deadline = DispatchTime.now() + 5
             var clean = true
             for g in all where g.wait(timeout: deadline) != .success { clean = false }
             if clean { Devices.shutdown() }
+            let saveDeadline = DispatchTime.now() + 60
+            for g in writing { _ = g.wait(timeout: saveDeadline) }
             DispatchQueue.main.async { MainActor.assumeIsolated { done() } }
         }
     }

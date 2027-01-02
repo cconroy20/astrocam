@@ -125,6 +125,13 @@ public final class SimulatedCamera: CameraBackend {
 
     public func cancel() { canceled.set() }
 
+    /// Test hook: this many connections are refused before one succeeds.
+    nonisolated(unsafe) public static var refusals = 0
+    public static func checkRefusal() throws {
+        openLock.lock(); defer { openLock.unlock() }
+        if refusals > 0 { refusals -= 1; throw CameraError("simulated refusal") }
+    }
+
     /// Waits as a camera would while connecting; a cancel() ends the wait. Returns false when canceled.
     public func simulateOpen() -> Bool { Self.openDelay <= 0 || canceled.sleep(Self.openDelay) }
 

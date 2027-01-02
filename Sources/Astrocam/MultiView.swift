@@ -179,6 +179,7 @@ struct MultiTile: View {
             StatusDot(status: model.status)
             Text(model.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
                 .lineLimit(1).truncationMode(.middle)
+            if let p = model.saveProblem { SaveWarning().help(p) }
             TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                 detail
             }

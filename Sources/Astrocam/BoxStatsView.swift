@@ -102,7 +102,9 @@ struct CountHistogram: View {
     private var limits: (lo: Int, hi: Int) {
         let lo = full ? stats.min : stats.percentile(0.001)
         let hi = full ? stats.max : stats.percentile(0.999)
-        return (lo, max(hi, lo + 1))
+        // Kept inside the 65536 counts of the histogram: a saturated box has both ends at 65535.
+        let a = min(lo, 65534)
+        return (a, min(max(hi, a + 1), 65535))
     }
 
     var body: some View {

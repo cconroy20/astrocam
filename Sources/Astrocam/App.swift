@@ -107,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// in front. ASTRO_TAB=N brings tab N (from 0) to the front before the snapshot. ASTRO_ERROR=text shows a test error.
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
+        if env["ASTRO_TEST"] == "checks" { MainActor.assumeIsolated { runChecks(sessions) }; return }
         if let t = env["ASTRO_TEST"] { MainActor.assumeIsolated { runShutdownTest(t) }; return }
         if let b = env["ASTRO_BENCH"] { MainActor.assumeIsolated { runMultiBench(sessions, spec: b) }; return }
         MainActor.assumeIsolated {
@@ -341,6 +342,7 @@ struct TabChip: View {
             StatusDot(status: model.status)
             Text(model.title).font(.system(size: 13, weight: on ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
                 .foregroundStyle(on ? Theme.text : Color.secondary)
+            if let p = model.saveProblem { SaveWarning().help(p) }
             Button { sessions.close(model) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
                 .buttonStyle(.plain).foregroundStyle(.secondary).help("Close this tab and release its camera")
         }
@@ -353,6 +355,14 @@ struct TabChip: View {
         .onTapGesture { sessions.activate(model) }
         .help(model.props.map { "\($0.manufacturer) \($0.model), serial \($0.serial), \($0.driver.label)" }
               ?? model.device.map { "\($0.name), serial \($0.serial.isEmpty ? "unknown" : $0.serial), \($0.driver.label)" } ?? model.title)
+    }
+}
+
+/// Frames are not reaching the disk: a triangle, so the sign does not rest on color.
+struct SaveWarning: View {
+    var body: some View {
+        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.warn)
+            .accessibilityLabel("Frames not saved")
     }
 }
 
@@ -641,12 +651,19 @@ struct StatusBar: View {
                     .monospacedDigit().foregroundStyle(m.saturated ? Theme.warn : Theme.text)
                     .help(m.saturated ? "FWHM of the source, which is saturated: an underestimate" : "FWHM of the source being followed")
             }
+            if let p = model.saveProblem {
+                Button { model.dismissSaveProblem() } label: {
+                    HStack(spacing: 5) { SaveWarning(); Text(model.autosave ? "Frames skipped" : "Autosave stopped").foregroundStyle(Theme.warn) }
+                }
+                .buttonStyle(.plain).fixedSize().help(p + " Click to dismiss.")
+            }
             if model.processingBackground {
                 ProgressView().controlSize(.small).help("Removing the background")
             }
             if model.running {
-                Text(model.looping ? "looping" : "exposing")
-                    .font(.system(size: 13, weight: .regular)).foregroundStyle(Theme.accent)
+                Text((model.looping ? "looping" : "exposing") + (model.autosave ? ", autosaving" : ", not saving"))
+                    .font(.system(size: 13, weight: .regular)).foregroundStyle(Theme.accent).fixedSize()
+                    .help(model.autosave ? "Each frame is written to \(model.saveFolder.path)" : "Frames are shown only. Turn on Autosave each frame, in Save file, to write them.")
             }
             if model.units == .um && model.pixelMicrons == nil {
                 Text("no pixel size").foregroundStyle(Theme.warn).help("Neither the camera nor the file gives a pixel size, so lengths stay in pixels")

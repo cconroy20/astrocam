@@ -92,14 +92,14 @@ final class CameraModel: ObservableObject {
     let id = UUID()
     let tabKey: String
     @Published private(set) var title: String
-    @Published private(set) var connected = false
+    @Published private(set) var connected = false { didSet { updateAwake() } }
     @Published private(set) var busy = false
     /// The connection dropped (the camera was unplugged or stopped answering); the tab keeps its place and
     /// reattaches when the same camera appears again.
     @Published private(set) var lost = false
     @Published private(set) var lastError = false
     @Published private(set) var props: CameraProperties?
-    @Published private(set) var cooling: CoolingInfo?
+    @Published private(set) var cooling: CoolingInfo? { didSet { updateAwake() } }
     @Published var setpoint: Double { didSet { defaults.set(setpoint, forKey: "setpoint") } }
     @Published private(set) var gain: GainState?
     @Published var gainMode: GainMode = .custom
@@ -163,7 +163,7 @@ final class CameraModel: ObservableObject {
     @Published var subframe = Subframe(x: 0, y: 0, width: 1024, height: 1024)
     @Published var count = 1
     @Published var interval = 0.0
-    @Published private(set) var running = false
+    @Published private(set) var running = false { didSet { updateAwake() } }
     @Published private(set) var looping = false
     // Per-frame values live in small observable objects (LiveState.swift); the model forwards to them unpublished.
     let progressState = ProgressState(), rateState = RateState(), statsState = StatsState()
@@ -312,7 +312,19 @@ final class CameraModel: ObservableObject {
     @Published private(set) var sourceName = ""          // the file shown, when one was opened
 
     // Saving
-    @Published var autosave: Bool { didSet { defaults.set(autosave, forKey: "autosave"); if autosave { autosaveBroken = false } } }
+    @Published var autosave: Bool {
+        didSet {
+            defaults.set(autosave, forKey: "autosave")
+            guard autosave else { return }
+            if autosaveBroken { autosaveBytes = 0 }       // after a stop, the size limit counts afresh
+            autosaveBroken = false
+            saveProblem = nil
+        }
+    }
+    /// Why frames are not reaching the disk. Stays in the status bar, the tab and the Save file panel until autosave
+    /// is switched on again, a new run starts, or the user dismisses it.
+    @Published private(set) var saveProblem: String?
+    func dismissSaveProblem() { saveProblem = nil }
     @Published var saveFormat: SaveFormat { didSet { defaults.set(saveFormat.rawValue, forKey: "saveFormat") } }
     @Published var saveFolder: URL { didSet { defaults.set(saveFolder.path, forKey: "saveFolder"); refreshDiskFree() } }
     /// Autosave stops after writing this much in one run (Expose or Loop), so a loop left running cannot fill the disk.
@@ -327,6 +339,7 @@ final class CameraModel: ObservableObject {
     @Published var filterName: String { didSet { defaults.set(filterName, forKey: "filter") } }
     /// Focal length in millimeters; 0 when not set.
     @Published var focalLength: Double { didSet { defaults.set(focalLength, forKey: "focalLength") } }
+    private var openedID = ""                             // marks the opened file, for SaveNames
     @Published private(set) var lastSaved: URL?
 
     @Published private(set) var log: [LogLine] = []
@@ -354,7 +367,7 @@ final class CameraModel: ObservableObject {
     private var shownRawSerial = 0                        // the raw frame the shown frame came from
     private var processing = false
     private var processPending = false
-    private var autosaveInFlight = 0                      // autosaves queued or writing; at most `maxAutosaves`
+    private var autosaveInFlight = 0                      // files queued or writing; at most `maxAutosaves` of each format
     private var autosaveSkipped = 0                       // frames skipped this run because the disk fell behind
     private var autosaveBroken = false                    // a write failed; autosave stays off until switched on again
     private static let maxAutosaves = 2
@@ -368,9 +381,13 @@ final class CameraModel: ObservableObject {
     nonisolated static func volumeSpace(_ url: URL) -> (free: Int64, total: Int64)? {
         var u = url
         while !FileManager.default.fileExists(atPath: u.path), u.pathComponents.count > 1 { u.deleteLastPathComponent() }
-        guard let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]),
-              let free = v.volumeAvailableCapacityForImportantUsage, let total = v.volumeTotalCapacity else { return nil }
-        return (free, Int64(total))
+        guard let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey, .volumeTotalCapacityKey]),
+              let total = v.volumeTotalCapacity else { return nil }
+        // macOS gives the first figure, which counts space it can purge, only for APFS. On exFAT, HFS+ and network
+        // volumes it is 0 or missing, and the plain figure is the right one.
+        let important = v.volumeAvailableCapacityForImportantUsage ?? 0, plain = v.volumeAvailableCapacity.map(Int64.init)
+        guard important > 0 || plain != nil else { return nil }
+        return (max(important, plain ?? 0), Int64(total))
     }
 
     func refreshDiskFree() {
@@ -388,7 +405,21 @@ final class CameraModel: ObservableObject {
         guard !autosaveBroken else { return }
         autosave = false
         autosaveBroken = true
+        saveProblem = message
         note(message, error: true)
+    }
+
+    /// Counts a frame that autosave had to skip. The warning appears at the first one and is brought up to date at
+    /// most every 2 s, since each change redraws the window.
+    private func countSkipped() {
+        autosaveSkipped += 1
+        guard !autosaveBroken, Date().timeIntervalSince(skipShownAt) > 2 else { return }
+        skipShownAt = Date()
+        saveProblem = Self.skippedText(autosaveSkipped)
+    }
+    private var skipShownAt = Date.distantPast
+    private static func skippedText(_ n: Int) -> String {
+        "Autosave skipped \(n) \(n == 1 ? "frame" : "frames") in this run: the disk could not keep up with the camera."
     }
     private var adoptHooks: [Int: (Stats) -> Void] = [:]  // run when the frame with this serial reaches the screen
     private var pngWaiting: [Int: Frame] = [:]            // autosaved frames whose PNG waits for the frame to reach the screen
@@ -477,12 +508,31 @@ final class CameraModel: ObservableObject {
     /// The driver this tab's camera uses.
     var driver: CameraDriver { device?.driver ?? .sim }
 
+    /// True when the camera dropped out and it is time for the next try at taking it back.
+    var wantsReattach: Bool { lost && !busy && !closed && Date() >= nextReattach }
+    private var reattachFailures = 0
+    private var nextReattach = Date.distantPast
+
+    /// Holds off idle sleep and App Nap while the camera exposes or its cooler runs, so an unattended run is never
+    /// cut short and a warm-up ramp, which advances only while the app polls, goes on. The display may still sleep.
+    private var awake: NSObjectProtocol?
+    private func updateAwake() {
+        let want = !closed && (running || (connected && cooling?.on == true))
+        if want, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Astrocam: \(title) is exposing or cooling")
+        } else if !want, let a = awake {
+            ProcessInfo.processInfo.endActivity(a)
+            awake = nil
+        }
+    }
+
     /// Opens the camera this tab belongs to (or the simulator).
     /// `fresh` is the camera's entry from the latest scan, so a reconnect never uses a stale driver index.
     func connect(with fresh: DeviceInfo? = nil) {
         guard !connected, !busy, !closed else { return }
         if let fresh, fresh.id == device?.id { device = fresh }
         busy = true
+        let reattaching = lost
         lost = false
         lastError = false
         connectError = nil
@@ -490,7 +540,7 @@ final class CameraModel: ObservableObject {
         cameraQueue.async {
             do {
                 let cam: CameraBackend
-                if let dev { cam = try Devices.open(dev) } else { let sim = SimulatedCamera(); sim.scene = scene; cam = sim }
+                if let dev { cam = try Devices.open(dev) } else { try SimulatedCamera.checkRefusal(); let sim = SimulatedCamera(); sim.scene = scene; cam = sim }
                 // The tab was closed while the camera opened: close it again at once. Otherwise cancel() can reach it.
                 guard self.holder.install(cam) else { Devices.close(cam); return }
                 if let sim = cam as? SimulatedCamera, !sim.simulateOpen() { _ = self.holder.take(); Devices.close(cam); return }
@@ -566,6 +616,7 @@ final class CameraModel: ObservableObject {
                 Task { @MainActor in
                     guard !self.closed else { return }
                     self.busy = false
+                    self.reattachFailures = 0
                     self.connected = true
                     self.props = p
                     self.setGainState(g2 ?? g)
@@ -614,6 +665,16 @@ final class CameraModel: ObservableObject {
                     self.busy = false
                     self.lastError = true
                     let detail = error.localizedDescription
+                    if reattaching {
+                        // A camera just plugged in can refuse the first tries. The scan keeps trying, each time after a
+                        // longer wait (2 s to 1 min); only the first failure goes to the log.
+                        self.reattachFailures += 1
+                        self.nextReattach = Date().addingTimeInterval(min(60, pow(2, Double(self.reattachFailures))))
+                        self.lost = true
+                        self.connectError = "Could not reconnect yet: \(detail)\(detail.hasSuffix(".") ? "" : ".") The app keeps trying while the camera is plugged in."
+                        if self.reattachFailures == 1, let e = self.connectError { self.note(e, error: true) }
+                        return
+                    }
                     let msg = "Could not connect: \(detail)\(detail.hasSuffix(".") ? "" : ".") Quit other camera programs, check the cable and try Connect again."
                     self.connectError = msg
                     self.note(msg, error: true)
@@ -640,6 +701,7 @@ final class CameraModel: ObservableObject {
 
     private func releaseCamera() {
         statusTimer?.invalidate(); statusTimer = nil
+        statusFailures = 0
         connected = false
         props = nil; cooling = nil; gain = nil; speed = nil; caps = nil; advanced = nil; chamCaps = nil
         deviceTemp = nil; fps = nil
@@ -665,14 +727,23 @@ final class CameraModel: ObservableObject {
         guard connected, !lost else { return }
         if running { stop() }
         lost = true
+        reattachFailures = 0; nextReattach = .distantPast
         releaseCamera()
         note("\(why) Plug it in again and the tab reconnects.", error: true)
     }
 
     /// Stops every timer and closes the camera, as a tab is closed or the app quits. Returns at once: the camera
-    /// is told to cancel whatever blocks, then closes on its own queue. The group finishes when the camera is closed.
+    /// is told to cancel whatever blocks, then closes on its own queue. The first group finishes when the camera is
+    /// closed, the second when every frame handed to autosave is on disk.
     @discardableResult
-    func shutdown(warm: Bool) -> DispatchGroup {
+    func shutdown(warm: Bool) -> (camera: DispatchGroup, saves: DispatchGroup) {
+        // Frames whose PNG waits for the screen are written now, from the raw data.
+        for k in pngWaiting.keys.sorted() {
+            if let g = pngWaiting.removeValue(forKey: k) { save(g, only: .png, auto: true, last: true) }
+        }
+        let saves = DispatchGroup()
+        saves.enter()
+        imageQueue.async { saves.leave() }                // the queue is serial: every save is ahead of this
         closed = true
         holder.markClosed()
         statusTimer?.invalidate()
@@ -689,7 +760,7 @@ final class CameraModel: ObservableObject {
         }
         connected = false
         running = false
-        return group
+        return (group, saves)
     }
 
     private func onCamera(_ what: String, _ work: @escaping (CameraBackend) throws -> Void, then: (@MainActor () -> Void)? = nil) {
@@ -1015,6 +1086,8 @@ final class CameraModel: ObservableObject {
         stopRequested = false
         runID += 1
         autosaveSkipped = 0
+        skipShownAt = .distantPast
+        if autosave { saveProblem = nil }                 // a stopped autosave keeps its warning through the next run
         autosaveBytes = 0
         autosavePending = 0
         refreshDiskFree()
@@ -1133,7 +1206,8 @@ final class CameraModel: ObservableObject {
         pollTimer?.invalidate(); pollTimer = nil
         if let message { note(message) }
         if autosaveSkipped > 0 {
-            note("Autosave skipped \(autosaveSkipped) frames in this run: the disk could not keep up with the camera.", error: true)
+            saveProblem = Self.skippedText(autosaveSkipped)
+            note(Self.skippedText(autosaveSkipped), error: true)
             autosaveSkipped = 0
         }
     }
@@ -1547,20 +1621,21 @@ final class CameraModel: ObservableObject {
         if saveFormat.writesPNG {
             pngWaiting[rawSerial] = f
             // Never hold more than a few large frames waiting: the oldest is counted as skipped.
-            while pngWaiting.count > 3, let k = pngWaiting.keys.min() { pngWaiting[k] = nil; autosaveSkipped += 1 }
+            while pngWaiting.count > 3, let k = pngWaiting.keys.min() { pngWaiting[k] = nil; countSkipped() }
         }
     }
 
-    func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false) {
+    /// `last` marks a save made as the tab closes, which is never skipped for a busy disk.
+    func save(_ f: Frame? = nil, to url: URL? = nil, only: SaveFormat? = nil, auto: Bool = false, last: Bool = false) {
         guard let f = f ?? rawFrame else { return }
         if !auto { NSApp.keyWindow?.makeFirstResponder(nil) }     // end typing, so the name shows what is used
         if auto {
             guard !autosaveBroken else { return }
-            if autosaveInFlight >= Self.maxAutosaves { autosaveSkipped += 1; return }
+            if autosaveInFlight >= (saveFormat == .both ? 2 : 1) * Self.maxAutosaves, !last { countSkipped(); return }
             let est = estimatedBytes(f, only ?? saveFormat)
             let limit = Int64(autosaveLimitGB) * 1_000_000_000
             if autosaveBytes + autosavePending + est > limit {
-                stopAutosave("Autosave stopped: this run has written \(Self.gb(autosaveBytes + autosavePending)) of its \(autosaveLimitGB) GB limit. Raise the limit in Save file or switch Autosave on again for a new run.")
+                stopAutosave("Autosave stopped: this run has written \(Self.gb(autosaveBytes + autosavePending)) of its \(autosaveLimitGB) GB limit. Turn on Autosave each frame again, in Save file, to save up to the limit once more, or raise the limit first.")
                 return
             }
             autosaveInFlight += 1
@@ -1569,6 +1644,9 @@ final class CameraModel: ObservableObject {
         // The PNG shows the frame as displayed, background removal included.
         let shown = rawFrame?.start == f.start && shownRawSerial == rawSerial ? (frame ?? f) : f
         let base = folder(for: f).appendingPathComponent(fileName(for: f))
+        // The same frame may be saved again over its own file, and over no other.
+        let owner = !auto && !sourceName.isEmpty ? tabKey + openedID : tabKey + "\(f.start.timeIntervalSinceReferenceDate)"
+
         var targets: [URL] = []
         if let url {
             targets = [url]
@@ -1594,7 +1672,7 @@ final class CameraModel: ObservableObject {
                         self.diskFree = space.free
                         if auto {
                             self.autosaveInFlight -= 1; self.autosavePending -= est
-                            self.stopAutosave("Autosave stopped: \(msg) Free some space or choose another folder, then switch Autosave on again.")
+                            self.stopAutosave("Autosave stopped: \(msg) Free some space or choose another folder, then turn on Autosave each frame again.")
                         } else {
                             self.note("Not saved: \(msg)", error: true)
                         }
@@ -1606,7 +1684,8 @@ final class CameraModel: ObservableObject {
                                                 black: b, white: w, stretch: st, invert: inv, histogram: hist, map: map) : nil
             var failed = false
             var written: Int64 = 0
-            for target in targets where !failed {
+            for name in targets where !failed {
+                let target = url == nil ? SaveNames.free(name, owner: owner) : name
                 do {
                     if target.pathExtension.lowercased() == "png" {
                         try Self.writePNG(image, to: target)
@@ -1619,7 +1698,7 @@ final class CameraModel: ObservableObject {
                     failed = true
                     Task { @MainActor in
                         if auto {
-                            self.stopAutosave("Autosave stopped: \(error.localizedDescription) Check the save folder and the free disk space, then switch Autosave on again.")
+                            self.stopAutosave("Autosave stopped: \(error.localizedDescription) Check the save folder and the free disk space, then turn on Autosave each frame again.")
                         } else {
                             self.note("Save failed: \(error.localizedDescription)", error: true)
                         }
@@ -1636,11 +1715,13 @@ final class CameraModel: ObservableObject {
 
     nonisolated private static func writePNG(_ image: CGImage?, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let image, let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
+        let data = NSMutableData()
+        guard let image, let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
         CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
+        try (data as Data).write(to: url, options: .atomic)      // all of it or nothing, as for FITS
     }
 
     func saveAs() {
@@ -1699,6 +1780,7 @@ final class CameraModel: ObservableObject {
             f.pixelFormat = text("PIXFMT") ?? ""
             show(f)
             sourceName = url.lastPathComponent
+            openedID = UUID().uuidString
             note("Opened \(url.lastPathComponent)\(r.header["RESCALED"] == nil ? "" : ", with the values rescaled to 0–65535").")
         } catch {
             note("Open failed: \(error.localizedDescription)", error: true)
@@ -1726,6 +1808,32 @@ final class CameraHolder: @unchecked Sendable {
     func take() -> CameraBackend? { lock.lock(); defer { lock.unlock() }; let c = cam; cam = nil; return c }
     func markClosed() { lock.lock(); isClosed = true; lock.unlock() }
     func cancel() { camera?.cancel() }
+}
+
+/// Names for automatic saves that never replace a file already there: a name in use gets "-2", "-3" and so on. The
+/// one exception is the file an owner wrote itself, so saving one frame twice gives one file. Shared by all tabs, since
+/// two cameras can save into one folder at the same moment.
+enum SaveNames {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var owners: [String: String] = [:]
+    nonisolated(unsafe) private static var order: [String] = []
+
+    static func free(_ url: URL, owner: String) -> URL {
+        lock.lock(); defer { lock.unlock() }
+        let stem = url.deletingPathExtension().path, ext = url.pathExtension
+        var n = 1
+        while true {
+            let path = n == 1 ? url.path : "\(stem)-\(n).\(ext)"
+            if owners[path] == owner { return URL(fileURLWithPath: path) }
+            if owners[path] == nil, !FileManager.default.fileExists(atPath: path) {
+                owners[path] = owner
+                order.append(path)
+                if order.count > 4000 { for p in order.prefix(2000) { owners[p] = nil }; order.removeFirst(2000) }
+                return URL(fileURLWithPath: path)
+            }
+            n += 1
+        }
+    }
 }
 
 /// Hands a camera to its own queue. The camera is then used on that queue only.
